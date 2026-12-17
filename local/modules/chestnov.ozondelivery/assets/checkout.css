@@ -1,0 +1,127 @@
+/* Изолированные стили оформления заказа, в том числе в шаблонах Аспро. */
+.chestnov-ozon, .coz-dialog {
+    --coz-accent: #1056d5;
+    --coz-muted: #506078;
+    --coz-line: #d7dfea;
+    color: #17243b;
+    font: normal 15px/1.45 system-ui, sans-serif;
+    text-align: left;
+    overflow-wrap: anywhere;
+}
+.chestnov-ozon *, .coz-dialog, .coz-dialog * { box-sizing: border-box; }
+.chestnov-ozon[hidden], .coz-dialog [hidden], .coz-dialog:not([open]) { display: none !important; }
+.chestnov-ozon {
+    display: grid;
+    gap: 10px;
+    max-width: 470px;
+    margin: 12px 0;
+    padding: 14px;
+    background: #f3f7ff;
+    border-radius: 12px;
+}
+.chestnov-ozon:empty { display: none; }
+.chestnov-ozon .coz-label {
+    display: grid;
+    gap: 6px;
+    margin: 0;
+    color: inherit;
+    font-size: 14px;
+    font-weight: 600;
+}
+.chestnov-ozon .coz-input, .coz-dialog .coz-input {
+    display: block;
+    width: 100%;
+    min-width: 0;
+    height: 44px;
+    margin: 0;
+    padding: 8px 12px;
+    border: 1px solid var(--coz-line);
+    border-radius: 8px;
+    background: #fff;
+    color: inherit;
+    font: inherit;
+    font-size: 16px;
+}
+.chestnov-ozon .coz-button, .coz-dialog .coz-button, .coz-dialog .coz-link {
+    border: 0;
+    border-radius: 8px;
+    cursor: pointer;
+    background: var(--coz-accent);
+    color: #fff;
+    font: inherit;
+    font-weight: 600;
+    padding: 10px 16px;
+    min-height: 42px;
+    text-align: center;
+}
+.coz-dialog .coz-link { background: transparent; padding: 8px; color: var(--coz-accent); }
+.coz-dialog .coz-link:hover { background: #edf4ff; }
+.chestnov-ozon .coz-button:hover, .coz-dialog .coz-button:hover { background: #063ca2; }
+.chestnov-ozon :focus-visible, .coz-dialog :focus-visible {
+    outline: 2px solid #0968fa;
+    outline-offset: 2px;
+}
+.coz-dialog[open] {
+    position: fixed;
+    inset: 0;
+    z-index: 100000;
+    display: flex;
+    flex-direction: column;
+    margin: auto;
+    padding: 0;
+    width: 960px;
+    height: 660px;
+    max-width: calc(100vw - 32px);
+    max-height: calc(100vh - 40px);
+    max-height: calc(100dvh - 40px);
+    overflow: hidden;
+    background: white;
+    border: 0;
+    border-radius: 16px;
+    box-shadow: 0 15px 64px #16284835;
+}
+.coz-dialog::backdrop { background: #17243b88; }
+.coz-head, .coz-actions {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+}
+.coz-head { padding: 8px 16px; border-bottom: 1px solid var(--coz-line); }
+.coz-title { font-size: 18px; }
+.coz-layout, .coz-panel, .coz-map { min-height: 0; min-width: 0; }
+.coz-layout { display: flex; flex: 1; }
+.coz-map { flex: 1; background: #edf4ff; }
+.coz-panel {
+    display: flex;
+    flex: 1;
+    flex-direction: column;
+    padding: 15px;
+    gap: 10px;
+    overflow: auto;
+}
+.coz-map:not([hidden]) + .coz-panel { flex: 0 1 365px; }
+.coz-status, .coz-hours { color: var(--coz-muted); font-size: 14px; }
+.coz-hint { color: #704316; background: #fff4d7; padding: 8px; border-radius: 8px; font-size: 14px; }
+.coz-error { color: #ad1f37; }
+.coz-list { overflow: auto; overscroll-behavior: contain; flex: 1; min-height: 64px; }
+.coz-item { border-top: 1px solid var(--coz-line); padding: 12px 2px; }
+.coz-hours { display: block; margin-top: 4px; }
+.coz-item .coz-button { margin-top: 8px; }
+.coz-panel[aria-busy] .coz-list, .coz-panel[aria-busy] .coz-actions { opacity: .6; pointer-events: none; }
+@media (max-width: 700px) {
+    .coz-dialog[open] {
+        max-width: 100vw;
+        width: 100%;
+        max-height: 100vh;
+        max-height: 100dvh;
+        height: 100%;
+        border-radius: 0;
+        padding-bottom: env(safe-area-inset-bottom, 0px);
+    }
+    .coz-layout { flex-direction: column; }
+    .coz-map:not([hidden]) + .coz-panel { flex: 1.4; }
+    .coz-panel { padding: 12px; gap: 6px; }
+    .coz-item .coz-button { width: 100%; }
+    .coz-actions { font-size: 14px; }
+}

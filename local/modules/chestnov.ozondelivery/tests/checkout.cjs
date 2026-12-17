@@ -1,0 +1,206 @@
+// Запуск: node tests/checkout.cjs. Нужен Playwright с Chromium или PLAYWRIGHT_EXECUTABLE.
+// Все обращения браузера перехватываются, данные и карта тестовые.
+const assert = require('node:assert/strict');
+const path = require('node:path');
+const {chromium} = require(process.env.PLAYWRIGHT_MODULE || 'playwright');
+
+const marker = '<div class="chestnov-ozon" data-delivery="123" data-site="s1" data-lat="55.75" data-lon="37.6" data-phone-id="1" data-address-id="2" data-email-id="4" data-location-id="3" data-location="MSK"></div>';
+const html = '<!doctype html><html lang="ru"><head><meta charset="UTF-8"></head><body>' +
+    '<form name="ORDER_FORM" id="bx-soa-order-form">' +
+    '<input type="radio" name="DELIVERY_ID" value="123" checked><input type="radio" name="DELIVERY_ID" value="456">' +
+    '<input name="ORDER_PROP_1"><textarea name="ORDER_PROP_2">Дом</textarea>' +
+    '<input name="ORDER_PROP_3" value="MSK"><input name="ORDER_PROP_4">' +
+    '<section>' + marker + '</section><aside hidden>' + marker + '</aside></form></body></html>';
+
+async function run(browser) {
+    const page = await browser.newPage({viewport: {width: 350, height: 695}, serviceWorkers: 'block'});
+    page.setDefaultTimeout(4500);
+    const calls = [], errors = [];
+    let saved = null, reject = false;
+    page.on('pageerror', err => errors.push(err.message));
+    await page.route('**/*', async route => {
+        const req = route.request();
+        if (req.url() === 'https://checkout.invalid/') return route.fulfill({contentType: 'text/html', body: html});
+        if (req.url() !== 'https://checkout.invalid/bitrix/tools/chestnov_ozon_pickup.php') {
+            errors.push('Неожиданный сетевой запрос ' + req.url());
+            return route.abort();
+        }
+        const body = Object.fromEntries(new URLSearchParams(req.postData()));
+        calls.push(body);
+        assert.equal(req.method(), 'POST');
+        assert.equal(body.delivery, '123');
+        assert.equal(body.site, 's1');
+        assert.equal(body.sessid, 'test');
+        assert(['MSK','EKB'].includes(body.location));
+        let json = {ok: true};
+        const point = id => ({id, name: '<img src=x>', address: 'Город, дом ' + id, hours: '10–20', lat: 55.74, lon: 37.6});
+        switch (body.action) {
+            case 'restore': json.point = body.location === 'MSK' ? saved : null; break;
+            case 'check': json.emailRequired = true; break;
+            case 'city':
+                assert(body.query.length >= 2 && body.query.length <= 80);
+                json.cities = body.query === 'Москва' ? [
+                    {name: 'Москва, Россия', lat: 55.75, lon: 37.6},
+                    {name: 'Город без координат', lat: null, lon: null}
+                ] : [];
+                break;
+            case 'map':
+                assert(+body.south < 55.75 && +body.north > 55.75 && +body.west < 37.6 && +body.east > 37.6);
+                json.clusters = [{lat: 55.74, lon: 37.6, count: 21, ids: Array.from({length: 21}, (_, i) => String(i + 1))}];
+                break;
+            case 'points':
+                assert(JSON.parse(body.ids).length <= 20);
+                json.points = JSON.parse(body.ids).map(point);
+                break;
+            case 'select':
+                if (reject) json = {ok: false, error: 'Доставка недоступна'};
+                else {
+                    saved = {...point(body.point), phone: body.phone, eta: 'Через два дня'};
+                    json.point = saved;
+                }
+                break;
+            default: throw new Error('Неизвестный метод');
+        }
+        await route.fulfill({json});
+    });
+
+    async function init(withCenter = true) {
+        await page.goto('https://checkout.invalid/');
+        if (!withCenter) {
+            await page.locator('.chestnov-ozon').evaluateAll(nodes => nodes.forEach(node => {
+                node.dataset.lat = '';
+                node.dataset.lon = '';
+            }));
+        }
+        await page.evaluate(() => { window.BX = {bitrix_sessid: () => 'test', addCustomEvent() {}}; });
+        await page.addStyleTag({path: path.join(__dirname, '../assets/checkout.css')});
+        await page.addScriptTag({path: path.join(__dirname, '../assets/checkout.js')});
+    }
+
+    await init();
+    const phone = page.locator('section input[type=tel]'), open = page.locator('section button');
+    const hidden = page.locator('[name=CHESTNOV_OZON_POINT]');
+    await phone.fill('000');
+    await open.click();
+    assert(!calls.some(x => x.action === 'check'));
+    await phone.fill('8 (999) 555-23-23');
+    await open.click();
+    await page.locator('.coz-item').first().waitFor();
+    assert.equal(calls.find(x => x.action === 'check').phone, '79995552323');
+    assert.equal(await page.locator('.coz-dialog img').count(), 0);
+    assert.equal(await page.locator('.coz-item').count(), 20);
+    assert(await page.locator('.coz-dialog .coz-hint').isVisible());
+    assert.equal(await page.locator('.coz-map').isVisible(), false);
+    await page.getByText('Показать ещё', {exact: true}).click();
+    await page.locator('.coz-item').nth(20).waitFor({state: 'attached'});
+    await page.locator('.coz-dialog input').fill('дом 21');
+    assert.equal(await page.locator('.coz-item').count(), 1);
+    reject = true;
+    await page.locator('.coz-item button').click();
+    await page.getByText('Доставка недоступна').waitFor();
+    assert.equal(await hidden.inputValue(), '');
+    reject = false;
+    await page.locator('.coz-item button').click();
+    await page.locator('dialog').waitFor({state: 'detached'});
+    assert.equal(await hidden.inputValue(), '21');
+    assert.equal(await page.locator('[name=ORDER_PROP_2]').inputValue(), 'Город, дом 21');
+    assert.equal(await page.locator('[name=ORDER_PROP_1]').inputValue(), '8 (999) 555-23-23');
+    assert((await page.locator('aside .coz-status').textContent()).includes('Через два дня'));
+    assert(await page.locator('section .coz-hint').isVisible());
+    await page.locator('[name=ORDER_PROP_4]').fill('user@example.test');
+    await page.locator('[name=ORDER_PROP_4]').blur();
+    await page.locator('section .coz-hint').waitFor({state:'hidden'});
+    await page.locator('section').evaluate((node, source) => { node.innerHTML = source; }, marker);
+    await page.locator('section .coz-status').filter({hasText: 'дом 21'}).waitFor();
+    assert.equal(await hidden.count(), 1);
+    await page.locator('[name=DELIVERY_ID][value="456"]').check();
+    assert.equal(await hidden.count(), 0);
+    assert.equal(await page.locator('[name=ORDER_PROP_2]').inputValue(), 'Дом');
+    assert.equal(await open.isVisible(), false);
+    await init();
+    await page.locator('section .coz-status').filter({hasText: 'дом 21'}).waitFor();
+    assert.equal(await hidden.inputValue(), '21');
+    await page.locator('[name=ORDER_PROP_1]').fill('+79995552324');
+    assert.equal(await hidden.inputValue(), '');
+    assert.equal(await phone.inputValue(), '+79995552324');
+    async function mockMap() {
+        await page.evaluate(() => {
+        window.ymaps = {
+            ready: callback => callback(),
+            Map: class {
+                constructor(target) {
+                    this.geoObjects = {removeAll() {}, add() { target.textContent = 'Метка'; }};
+                    this.events = {add(name, cb) {
+                        if (name === 'click') target.onclick = () => cb({get: () => [55.75, 37.6]});
+                    }};
+                }
+                setCenter(xy) { window.recentered = xy; }
+                getCenter() { return [55.75, 37.6]; }
+                getBounds() { return [[55.65, 37.5], [55.85, 37.7]]; }
+                getZoom() { return 12; }
+                destroy() { window.destroyed = true; }
+            },
+            Placemark: class { constructor() { this.events = {add() {}}; } }
+        };
+        });
+    }
+    await mockMap();
+    await open.click();
+    await page.locator('.coz-map').filter({hasText: 'Метка'}).waitFor();
+    await page.keyboard.press('Escape');
+    await page.locator('dialog').waitFor({state: 'detached'});
+    assert(await page.evaluate(() => window.destroyed));
+    await init();
+    await page.locator('section .coz-status').filter({hasText: 'дом 21'}).waitFor();
+    await page.locator('.chestnov-ozon').evaluateAll(nodes => nodes.forEach(node => { node.dataset.location = 'EKB'; }));
+    await page.locator('section .coz-status').filter({hasText: 'не выбран'}).waitFor();
+    assert.equal(await hidden.inputValue(), '');
+    assert.equal(await page.locator('[name=ORDER_PROP_2]').inputValue(), 'Дом');
+
+    saved = null;
+    await init(false);
+    await phone.fill('79995552323');
+    const mapRequests = () => calls.filter(c => c.action === 'map').length;
+    const initial = mapRequests();
+    await open.click();
+    const city = page.getByPlaceholder('Город или посёлок');
+    await city.fill('А');
+    await city.press('Enter');
+    await page.getByText('Введите от 2 до 80 символов.').waitFor();
+    assert(!calls.some(c => c.action === 'city'));
+    await city.fill('Нетгорода');
+    await page.getByText('Найти', {exact: true}).click();
+    await page.getByText(/Ничего не найдено/).waitFor();
+    await city.fill(' Москва ');
+    await city.press('Enter');
+    await page.getByText('Москва, Россия').waitFor();
+    assert.equal(await page.getByText('Город без координат').count(), 0);
+    assert.equal(mapRequests(), initial);
+    await page.getByText('Москва, Россия').click();
+    await page.locator('.coz-item button').first().waitFor();
+    await page.getByText('Сменить область поиска').click();
+    await city.press('Enter');
+    await page.getByText('Москва, Россия').click();
+    await page.locator('.coz-item button').first().click();
+    await page.locator('dialog').waitFor({state: 'detached'});
+    assert.equal(await hidden.inputValue(), '1');
+    saved = null;
+    await page.locator('.chestnov-ozon').evaluateAll(nodes => nodes.forEach(node => { node.dataset.revision = 'test-cart-change'; }));
+    await page.locator('section .coz-status').filter({hasText: 'не выбран'}).waitFor();
+    assert.equal(await hidden.inputValue(), '');
+    assert.equal(await page.locator('[name=ORDER_PROP_2]').inputValue(), 'Дом');
+    await mockMap();
+    await open.click();
+    await page.locator('.coz-map').click();
+    await page.locator('.coz-map').filter({hasText: 'Метка'}).waitFor();
+    assert.deepEqual(await page.evaluate(() => window.recentered), [55.75, 37.6]);
+    await page.keyboard.press('Escape');
+    await page.locator('dialog').waitFor({state: 'detached'});
+    assert.deepEqual(errors, []);
+    console.log('OK: список, карта, проверка, ошибка, выбор, телефон, адрес, AJAX, сессия, город, корзина и смена доставки.');
+}
+
+(async () => {
+    const browser = await chromium.launch({executablePath: process.env.PLAYWRIGHT_EXECUTABLE, headless: true});
+    try { await run(browser); } finally { await browser.close(); }
+})().catch(err => { console.error(err); process.exitCode = 1; });

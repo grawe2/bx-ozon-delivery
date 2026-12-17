@@ -1,0 +1,305 @@
+<?php
+declare(strict_types=1);
+
+namespace Chestnov\OzonDelivery;
+
+use Bitrix\Main\Context;
+use Bitrix\Main\Event;
+use Bitrix\Main\EventResult;
+use Bitrix\Main\Page\Asset;
+use Bitrix\Sale\Delivery\Services\Manager;
+use Bitrix\Sale\Location\LocationTable;
+use Bitrix\Sale\Order;
+use Bitrix\Sale\ResultError;
+use Bitrix\Sale\Shipment;
+
+final class Checkout
+{
+    private const SESSION = 'chestnov.ozondelivery.checkout';
+    private const TTL = 1800;
+    private static array $markers = [];
+    private static array $pending = [];
+
+    public static function handlers(): EventResult
+    {
+        return new EventResult(EventResult::SUCCESS, [
+            '\\' . Handler::class => '/local/modules/chestnov.ozondelivery/lib/handler.php',
+        ], 'chestnov.ozondelivery');
+    }
+
+    private static function assets(): void
+    {
+        static $added = false;
+        if (!$added) {
+            $added = true;
+            \CJSCore::Init(['core']);
+            Asset::getInstance()->addJs('/local/modules/chestnov.ozondelivery/assets/checkout.js');
+            Asset::getInstance()->addCss('/local/modules/chestnov.ozondelivery/assets/checkout.css');
+        }
+    }
+
+    /** Also load the picker if a later location change first makes Ozon available. */
+    public static function onJsData(&$result, &$parameters): void
+    {
+        self::assets();
+        if (!isset($result['JS_DATA']['DELIVERY']) || !is_array($result['JS_DATA']['DELIVERY'])) {
+            return;
+        }
+        foreach ($result['JS_DATA']['DELIVERY'] as $key => &$service) {
+            $id = (int)($service['ID'] ?? $key);
+            if (!isset(self::$markers[$id])) {
+                continue;
+            }
+            if (empty($service['LOGOTIP_SRC']) && empty($service['LOGOTIP'])) {
+                $service['LOGOTIP_SRC'] = '/local/modules/chestnov.ozondelivery/assets/pickup.svg';
+            }
+            $description = (string)($service['DESCRIPTION'] ?? '');
+            if (!str_contains($description, 'class="chestnov-ozon"')) {
+                $service['DESCRIPTION'] = $description . self::$markers[$id];
+            }
+        }
+        unset($service);
+    }
+
+    private static function service(int $id, bool $active): int
+    {
+        if ($id < 1) {
+            return 0;
+        }
+        $row = Manager::getById($id);
+        if (!$row || ltrim((string)$row['CLASS_NAME'], '\\') !== Handler::class || ($active && $row['ACTIVE'] !== 'Y')) {
+            return 0;
+        }
+        $account = (int)($row['CONFIG']['MAIN']['ACCOUNT_ID'] ?? 0);
+        if (!$account) {
+            throw new \DomainException('Подключение Ozon не настроено.');
+        }
+        return $account;
+    }
+
+    public static function accountId(Shipment $shipment): int
+    {
+        return self::service((int)$shipment->getDeliveryId(), false);
+    }
+
+    private static function properties(Order $order): array
+    {
+        $props = $order->getPropertyCollection();
+        return [
+            'location' => $props->getDeliveryLocation() ?: $props->getItemByOrderPropertyCode('LOCATION'),
+            'phone' => $props->getPhone() ?: $props->getItemByOrderPropertyCode('PHONE'),
+            'email' => $props->getUserEmail() ?: $props->getItemByOrderPropertyCode('EMAIL'),
+            'address' => $props->getItemByOrderPropertyCode('ADDRESS') ?: $props->getItemByOrderPropertyCode('DELIVERY_ADDRESS'),
+        ];
+    }
+
+    private static function center(string $code): array
+    {
+        if ($code !== '') {
+            $row = LocationTable::getList([
+                'select'=>['LATITUDE','LONGITUDE'], 'filter'=>['=CODE'=>$code], 'limit'=>1,
+            ])->fetch();
+            if ($row && ((float)$row['LATITUDE'] || (float)$row['LONGITUDE'])) {
+                return [(float)$row['LATITUDE'], (float)$row['LONGITUDE']];
+            }
+        }
+        return ['', ''];
+    }
+
+    private static function cities(string $query): array
+    {
+        $query = trim($query);
+        if (!preg_match('/^[\p{L}0-9 .-]{2,80}$/uD', $query)) {
+            throw new \DomainException('Укажите название города от 2 до 80 символов.');
+        }
+        $rows = LocationTable::getList([
+            'select'=>['CITY_NAME'=>'NAME.NAME', 'LATITUDE', 'LONGITUDE'],
+            'filter'=>['=NAME.LANGUAGE_ID'=>'ru', '=NAME.NAME'=>$query, '!=LATITUDE'=>0],
+            'limit'=>15,
+        ]);
+        $cities = [];
+        while ($row = $rows->fetch()) {
+            $cities[] = ['name'=>$row['CITY_NAME'], 'lat'=>(float)$row['LATITUDE'], 'lon'=>(float)$row['LONGITUDE']];
+        }
+        return $cities;
+    }
+
+    private static function fingerprint(array $items, int $account, string $location): string
+    {
+        usort($items, static fn($a,$b) => strcmp($a['offer_id'], $b['offer_id']));
+        return hash('sha256', json_encode([$account,$location,$items], JSON_THROW_ON_ERROR));
+    }
+
+    /** Only the shipment calculated by Bitrix supplies prices, SKUs and quantities. */
+    public static function capture(Shipment $shipment, int $delivery, int $account, string $key): string
+    {
+        $order = $shipment->getCollection()->getOrder();
+        $site = (string)$order->getSiteId();
+        $props = self::properties($order);
+        $location = (string)($props['location'] ? $props['location']->getValue() : '');
+        $items = Cargo::fromShipment($shipment, $account);
+        $hash = self::fingerprint($items, $account, $location);
+        $state = &$_SESSION[self::SESSION][$site][$delivery];
+        if (($state['hash'] ?? '') !== $hash || ($state['until'] ?? 0) < time()) {
+            $state = compact('account','location','items','hash');
+        }
+        $state['until'] = time() + self::TTL;
+        [$lat, $lon] = self::center($location);
+        $attrs = compact('delivery','site','location','lat','lon','key');
+        $attrs['revision'] = substr($hash, 0, 16);
+        foreach ($props as $role=>$property) {
+            $attrs[$role . '-id'] = $property ? (int)$property->getPropertyId() : 0;
+        }
+        $html = '<div class="chestnov-ozon"';
+        foreach ($attrs as $name=>$value) {
+            $html .= ' data-' . $name . '="' . htmlspecialchars((string)$value, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8') . '"';
+        }
+        self::assets();
+        return self::$markers[$delivery] = $html . '></div>';
+    }
+
+    private static function throttle(string $action): void
+    {
+        $bucket = in_array($action, ['check','select'], true) ? 'phone' : 'map';
+        $rate = &$_SESSION[self::SESSION . '.rate'][$bucket];
+        if (($rate['expires'] ?? 0) <= time()) {
+            $rate = ['expires'=>time()+60, 'count'=>0];
+        }
+        if (++$rate['count'] > ($bucket === 'phone' ? 12 : 100)) {
+            throw new \DomainException('Слишком много запросов. Повторите через минуту.');
+        }
+    }
+
+    public static function pickup(array $input): array
+    {
+        $action = (string)($input['action'] ?? '');
+        self::throttle($action);
+        $site = (string)($input['site'] ?? '');
+        $delivery = (int)($input['delivery'] ?? 0);
+        if (!isset($_SESSION[self::SESSION][$site][$delivery])) {
+            throw new \DomainException('Обновите оформление заказа и выберите доставку заново.');
+        }
+        $state = &$_SESSION[self::SESSION][$site][$delivery];
+        $account = $state['account'];
+        if ($state['until'] < time() || $state['location'] !== (string)($input['location'] ?? '')
+            || self::service($delivery, true) !== $account) {
+            throw new \DomainException('Данные доставки изменились. Обновите оформление заказа.');
+        }
+        if ($action === 'restore') {
+            return ['point'=>($state['expires'] ?? 0) > time() ? $state['point'] : null];
+        }
+        $phone = Phone::normalize((string)($input['phone'] ?? ''));
+        if ($action === 'check') {
+            $required = Delivery::checkPhone($account, $phone);
+            $state['checked'] = $phone;
+            return ['emailRequired'=>$required];
+        }
+        if (($state['checked'] ?? '') !== $phone) {
+            throw new \DomainException('Сначала проверьте номер телефона.');
+        }
+        if ($action === 'city') {
+            return ['cities'=>self::cities((string)($input['query'] ?? ''))];
+        }
+        if ($action === 'map') {
+            return ['clusters'=>Points::map($account, $input)];
+        }
+        if ($action === 'points') {
+            $ids = json_decode((string)($input['ids'] ?? ''), true);
+            if (!is_array($ids) || !array_is_list($ids)) {
+                throw new \DomainException('Не удалось определить пункты выдачи.');
+            }
+            $points = Points::info($account, $ids);
+            if ($points && Delivery::business($account)) {
+                $points = Business::available($account, $points, $state['items']);
+            }
+            return ['points'=>$points];
+        }
+        if ($action === 'select') {
+            $id = (string)Delivery::pointId((string)($input['point'] ?? ''));
+            $info = Points::info($account, [$id])[0] ?? null;
+            if (!$info || (string)$info['id'] !== $id || empty($info['address'])) {
+                throw new \DomainException('Этот ПВЗ недоступен. Выберите другой.');
+            }
+            $quote = Delivery::checkout($account, $state['items'], $id, $phone);
+            $state['point'] = [
+                'id'=>$id, 'address'=>$info['address'], 'name'=>$info['name'], 'phone'=>$phone,
+                'eta'=>$quote['eta'], 'emailRequired'=>!empty($quote['email_required']),
+            ];
+            $state['expires'] = time() + self::TTL;
+            return ['point'=>$state['point']];
+        }
+        throw new \DomainException('Неизвестная операция выбора ПВЗ.');
+    }
+
+    public static function beforeSave(Event $event): ?EventResult
+    {
+        $order = $event->getParameter('ENTITY');
+        if (!$order instanceof Order || $order->getId()) {
+            return null;
+        }
+        $key = spl_object_id($order);
+        unset(self::$pending[$key]);
+        try {
+            foreach ($order->getShipmentCollection() as $shipment) {
+                if ($shipment->isSystem() || !($account = self::accountId($shipment))) {
+                    continue;
+                }
+                $site = (string)$order->getSiteId();
+                $delivery = (int)$shipment->getDeliveryId();
+                $state = $_SESSION[self::SESSION][$site][$delivery] ?? [];
+                $point = $state['point'] ?? null;
+                $props = self::properties($order);
+                $location = (string)($props['location'] ? $props['location']->getValue() : '');
+                $request = Context::getCurrent()->getRequest();
+                $posted = $request->getPost('CHESTNOV_OZON_POINT');
+                if ($posted === null && is_array($form = $request->getPost('order'))) {
+                    $posted = $form['CHESTNOV_OZON_POINT'] ?? null;
+                }
+                if (!$point || ($state['expires'] ?? 0) <= time() || $state['account'] !== $account
+                    || self::service($delivery, true) !== $account || !is_scalar($posted) || $point['id'] !== (string)$posted
+                    || $state['hash'] !== self::fingerprint(Cargo::fromShipment($shipment, $account), $account, $location)) {
+                    throw new \DomainException('Выберите пункт выдачи Ozon для текущего заказа.');
+                }
+                if ($props['phone'] && Phone::normalize((string)$props['phone']->getValue()) !== $point['phone']) {
+                    throw new \DomainException('Телефон изменился. Выберите ПВЗ заново.');
+                }
+                if ($point['emailRequired'] && (!$props['email'] || !filter_var($props['email']->getValue(), FILTER_VALIDATE_EMAIL))) {
+                    throw new \DomainException('Для получения в Ozon укажите электронную почту.');
+                }
+                if ($props['address'] && !$props['address']->setValue($point['address'])->isSuccess()) {
+                    throw new \DomainException('Не удалось записать адрес ПВЗ в заказ.');
+                }
+                self::$pending[$key][] = compact('shipment','account','point','site','delivery');
+            }
+        } catch (\Throwable $e) {
+            unset(self::$pending[$key]);
+            $message = $e instanceof \DomainException ? $e->getMessage() : 'Не удалось проверить пункт выдачи Ozon.';
+            return new EventResult(EventResult::ERROR, new ResultError($message, 'CHESTNOV_OZON_PICKUP'), 'chestnov.ozondelivery');
+        }
+        return null;
+    }
+
+    public static function afterSave(Event $event): void
+    {
+        $order = $event->getParameter('ENTITY');
+        if (!$order instanceof Order || !$order->getId() || !$event->getParameter('IS_NEW')) {
+            return;
+        }
+        $key = spl_object_id($order);
+        $bindings = self::$pending[$key] ?? [];
+        unset(self::$pending[$key]);
+        foreach ($bindings as $data) {
+            $shipment = $data['shipment'];
+            try {
+                Shipments::bind((int)$order->getId(), (int)$shipment->getId(), $data['account'], $data['point']);
+                unset($_SESSION[self::SESSION][$data['site']][$data['delivery']]);
+            } catch (\Throwable) {
+                \CEventLog::Add([
+                    'SEVERITY'=>'ERROR', 'AUDIT_TYPE_ID'=>'CHESTNOV_OZON_BIND', 'MODULE_ID'=>'chestnov.ozondelivery',
+                    'ITEM_ID'=>(int)$order->getId(), 'DESCRIPTION'=>'Ошибка записи ПВЗ ' . $data['point']['id']
+                        . ' для отгрузки ' . (int)$shipment->getId() . '. Проверьте заказ до передачи в Ozon.',
+                ]);
+            }
+        }
+    }
+}

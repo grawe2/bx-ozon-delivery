@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="120" height="72" viewBox="0 0 120 72" role="img" aria-label="Доставка в пункт выдачи">
+  <rect width="120" height="72" rx="14" fill="#f3f7ff"/>
+  <path d="M37 24l21-10 21 10v23L58 58 37 47z" fill="#1462de"/>
+  <path d="M37 24l21 10 21-10M58 34v24M48 19l21 10" fill="none" stroke="#fff" stroke-width="2.8" stroke-linejoin="round"/>
+  <path d="M82 55c0 0-13-13-13-22a13 13 0 0 1 26 0c0 9-13 22-13 22Z" fill="#ec2670" stroke="#f3f7ff" stroke-width="3"/>
+  <circle cx="82" cy="33" r="5" fill="#fff"/>
+</svg>

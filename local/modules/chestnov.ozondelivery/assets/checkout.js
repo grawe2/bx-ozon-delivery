@@ -1,0 +1,607 @@
+// Виджет ПВЗ в описании службы доставки. Все данные заказа проверяются на сервере.
+(() => {
+    'use strict';
+    const marker = '.chestnov-ozon[data-delivery]';
+    const fieldName = 'CHESTNOV_OZON_POINT';
+    const once = Symbol.for('chestnov.ozondelivery.checkout');
+    if (window[once]) return;
+    window[once] = true;
+
+    function element(tag, cls, text) {
+        const el = document.createElement(tag);
+        if (cls) el.className = 'coz-' + cls;
+        if (text) el.textContent = text;
+        return el;
+    }
+
+    function button(text, fn, cls = 'button') {
+        const el = element('button', cls, text);
+        el.type = 'button';
+        el.addEventListener('click', fn);
+        return el;
+    }
+
+    function phone(value) {
+        const raw = String(value || '').trim();
+        if (!/^\+?[\d ()-]+$/.test(raw)) return '';
+        const digits = raw.replace(/\D/g, '');
+        return /^(?:7|8)?\d{10}$/.test(digits) ? '7' + digits.slice(-10) : '';
+    }
+
+    function coords(lat, lon) {
+        if (lat == null || lon == null || lat === '' || lon === '') return null;
+        const a = Number(lat), b = Number(lon);
+        return Math.abs(a) <= 90 && Math.abs(b) <= 180 && (a || b) ? [a, b] : null;
+    }
+
+    async function request(state, action, extra = {}, signal) {
+        const sessid = window.BX?.bitrix_sessid?.();
+        if (!sessid) throw new Error('Обновите страницу для проверки сеанса.');
+        const {delivery, site, location} = state.cfg;
+        const body = new URLSearchParams({action, delivery, site, location, sessid,
+            phone: phone(state.tel), ...extra});
+        const controller = new AbortController();
+        const stop = () => controller.abort();
+        if (signal?.aborted) stop();
+        signal?.addEventListener('abort', stop, {once: true});
+        const timeout = setTimeout(stop, 30000);
+        let data;
+        try {
+            const response = await fetch('/bitrix/tools/chestnov_ozon_pickup.php', {
+                method: 'POST', credentials: 'same-origin', cache: 'no-store',
+                headers: {'X-Requested-With': 'XMLHttpRequest'}, body, signal: controller.signal
+            });
+            data = await response.json();
+            if (!response.ok && !data?.error) throw new Error();
+        } catch {
+            throw new Error('Не удалось связаться со службой доставки. Повторите попытку.');
+        } finally {
+            clearTimeout(timeout);
+            signal?.removeEventListener('abort', stop);
+        }
+        if (data?.ok !== true) throw new Error(data?.error || 'Проверка доставки не пройдена.');
+        return data;
+    }
+
+    // Используем уже подключённый API 2.1 либо ключ, указанный владельцем магазина.
+    let loading;
+    function maps(key) {
+        if (!window.ymaps && !key) return Promise.resolve(null);
+        if (loading) return loading;
+        loading = new Promise(resolve => {
+            const done = api => { clearTimeout(timer); resolve(api); };
+            const timer = setTimeout(() => done(null), 6500);
+            const ready = () => {
+                if (!window.ymaps?.ready) return done(null);
+                window.ymaps.ready(() => done(window.ymaps.Map ? window.ymaps : null));
+            };
+            if (window.ymaps) return ready();
+            const script = element('script');
+            script.src = 'https://api-maps.yandex.ru/2.1/?lang=ru_RU&apikey=' + encodeURIComponent(key);
+            script.async = true;
+            script.onload = ready;
+            script.onerror = () => done(null);
+            document.head.append(script);
+        }).finally(() => { loading = null; });
+        return loading;
+    }
+
+    function chooser(state) {
+        const dialog = element('dialog', 'dialog');
+        dialog.setAttribute('aria-label', 'Выбор пункта выдачи Ozon');
+        const head = element('div', 'head');
+        head.append(element('strong', 'title', 'Пункты выдачи Ozon'), button('Закрыть', close, 'link'));
+        const layout = element('div', 'layout');
+        const canvas = element('div', 'map');
+        const panel = element('div', 'panel');
+        const status = element('div', 'status', 'Проверяем доступность доставки…');
+        status.setAttribute('role', 'status');
+        const search = element('input', 'input');
+        search.type = 'search';
+        search.placeholder = 'Поиск по загруженным адресам';
+        search.setAttribute('aria-label', search.placeholder);
+        const list = element('div', 'list');
+        const more = button('Показать ещё', () => loadPage(), 'link');
+        const expand = button('Расширить область поиска', () => { radius *= 2; refresh(); }, 'link');
+        more.hidden = expand.hidden = search.hidden = canvas.hidden = true;
+        const actions = element('div', 'actions');
+        actions.append(more, expand);
+        panel.append(status, search, list, actions);
+        layout.append(canvas, panel);
+        dialog.append(head, layout);
+        document.body.append(dialog);
+        const life = new AbortController();
+        state.close = close;
+        let map, api, timer, pending, radius = 8, ids = [], selecting = false;
+        const results = new Map();
+        let center = coords(state.cfg.lat, state.cfg.lon);
+        const alive = () => !life.signal.aborted && forms.get(state.form) === state;
+
+        function close() {
+            if (life.signal.aborted) return;
+            life.abort();
+            pending?.abort();
+            clearTimeout(timer);
+            map?.destroy();
+            state.close = null;
+            if (dialog.open && dialog.close) dialog.close();
+            dialog.remove();
+        }
+
+        function notice(text, error = false) {
+            status.classList.toggle('coz-error', error);
+            status.textContent = text;
+        }
+
+        function render() {
+            const query = search.value.toLowerCase().trim();
+            list.replaceChildren();
+            for (const point of results.values()) {
+                if (query && !(point.address + ' ' + point.name).toLowerCase().includes(query)) continue;
+                const row = element('div', 'item');
+                row.append(element('strong', '', point.name || 'ПВЗ Ozon'));
+                row.append(element('div', '', point.address));
+                if (point.hours) row.append(element('small', 'hours', point.hours));
+                const pick = button('Выбрать', () => select(point));
+                pick.setAttribute('aria-label', 'Выбрать ' + point.address);
+                row.append(pick);
+                list.append(row);
+            }
+            if (!list.childElementCount) {
+                notice(query ? 'Среди загруженных адресов совпадений нет.' : 'В этой области нет доступных адресов.');
+            } else {
+                notice('Найдено адресов в списке: ' + list.childElementCount);
+            }
+            search.hidden = results.size === 0;
+        }
+
+        async function select(point) {
+            if (selecting) return;
+            selecting = true;
+            clearTimeout(timer);
+            pending?.abort();
+            panel.setAttribute('aria-busy', 'true');
+            notice('Проверяем доставку заказа в выбранный пункт…');
+            try {
+                const data = await request(state, 'select', {point: point.id}, life.signal);
+                if (!alive()) return;
+                if (!data.point?.address || String(data.point.id) !== String(point.id)) {
+                    throw new Error('Выберите другой пункт выдачи.');
+                }
+                close();
+                setPoint(state, data.point, true);
+            } catch (e) {
+                if (alive()) notice(e.message, true);
+            } finally {
+                selecting = false;
+                panel.removeAttribute('aria-busy');
+            }
+        }
+
+        function startRequest() {
+            pending?.abort();
+            pending = new AbortController();
+            return pending.signal;
+        }
+
+        // Ручной поиск меняет область просмотра, но не код местоположения заказа.
+        function cityPicker() {
+            const controls = element('div', 'actions');
+            const input = element('input', 'input');
+            input.type = 'search';
+            input.maxLength = 80;
+            input.placeholder = 'Город или посёлок';
+            input.setAttribute('aria-label', input.placeholder);
+            const change = button('Сменить область поиска', resetSearch, 'link');
+            change.hidden = true;
+            controls.append(input, button('Найти', find));
+            panel.insertBefore(controls, search);
+            panel.insertBefore(change, status);
+            input.addEventListener('keydown', event => {
+                if (event.key === 'Enter') { event.preventDefault(); find(); }
+            });
+            input.addEventListener('input', () => {
+                pending?.abort();
+                list.replaceChildren();
+                notice('Введите название населённого пункта и нажмите «Найти».');
+            });
+
+            function resetSearch() {
+                if (selecting) return;
+                center = null;
+                clearTimeout(timer);
+                pending?.abort();
+                results.clear();
+                ids = [];
+                radius = 8;
+                map?.geoObjects.removeAll();
+                list.replaceChildren();
+                change.hidden = search.hidden = more.hidden = expand.hidden = true;
+                controls.hidden = false;
+                notice(map ? 'Найдите город или укажите место на карте.' : 'Уточните город для поиска пунктов выдачи.');
+                input.focus();
+                input.select();
+            }
+
+            function choose(xy) {
+                if (!alive() || !xy || center) return;
+                pending?.abort();
+                controls.hidden = true;
+                change.hidden = false;
+                center = xy;
+                list.replaceChildren();
+                if (map) {
+                    notice('Ищем пункты выдачи…');
+                    map.setCenter(xy, 12, {duration: 0});
+                    clearTimeout(timer);
+                    timer = setTimeout(refresh, 350);
+                } else {
+                    refresh();
+                }
+            }
+
+            async function find() {
+                const query = input.value.trim();
+                if (query.length < 2 || query.length > 80) {
+                    notice('Введите от 2 до 80 символов.', true);
+                    input.focus();
+                    return;
+                }
+                const signal = startRequest();
+                list.replaceChildren();
+                notice('Ищем населённый пункт…');
+                try {
+                    const data = await request(state, 'city', {query}, signal);
+                    if (!alive() || signal.aborted) return;
+                    for (const city of data.cities || []) {
+                        const xy = coords(city.lat, city.lon);
+                        if (!xy || !city.name) continue;
+                        const row = element('div', 'item');
+                        row.append(button(city.name, () => choose(xy), 'link'));
+                        list.append(row);
+                    }
+                    notice(list.childElementCount ? 'Выберите населённый пункт.' : 'Ничего не найдено. Проверьте название города.');
+                } catch (e) {
+                    if (alive() && !signal.aborted) notice(e.message, true);
+                }
+            }
+
+            resetSearch();
+            return choose;
+        }
+
+        async function loadPage() {
+            if (selecting) return;
+            const signal = startRequest();
+            const batch = ids.slice(0, 20);
+            more.hidden = true;
+            notice('Загружаем адреса…');
+            try {
+                if (batch.length) {
+                    const data = await request(state, 'points', {ids: JSON.stringify(batch)}, signal);
+                    if (signal.aborted || !alive()) return;
+                    for (const p of data.points || []) {
+                        if (p?.address && batch.includes(String(p.id))) results.set(String(p.id), p);
+                    }
+                    ids.splice(0, batch.length);
+                }
+                render();
+            } catch (e) {
+                if (!signal.aborted && alive()) notice(e.message, true);
+            } finally {
+                if (!signal.aborted && alive()) {
+                    more.hidden = !ids.length;
+                    expand.hidden = !!map || radius >= 64;
+                }
+            }
+        }
+
+        function showClusters(groups) {
+            map.geoObjects.removeAll();
+            groups.forEach(group => {
+                const count = Number(group.count) || group.ids.length;
+                const pin = new api.Placemark(group.xy, count > 1 ? {iconContent: String(count)} : {}, {
+                    preset: count > 1 ? 'islands#blueCircleIcon' : 'islands#blueDotIcon'
+                });
+                pin.events.add('click', () => {
+                    if (selecting) return;
+                    if (count > 1 && map.getZoom() < 18) {
+                        map.setCenter(group.xy, Math.min(18, map.getZoom() + 2));
+                    } else {
+                        clearTimeout(timer);
+                        ids = group.ids.slice();
+                        results.clear();
+                        search.value = '';
+                        list.replaceChildren();
+                        loadPage();
+                    }
+                });
+                map.geoObjects.add(pin);
+            });
+        }
+
+        // Без карт центр берём из местоположения заказа. Радиус задаётся в километрах.
+        async function refresh() {
+            if (!alive() || selecting || !center) return;
+            const signal = startRequest();
+            const [lat, lon] = map ? map.getCenter() : center;
+            const dy = radius / 111, dx = dy / Math.max(0.1, Math.cos(lat * Math.PI / 180));
+            const [[south, west], [north, east]] = map ? map.getBounds() : [
+                [Math.max(-90, lat - dy), Math.max(-180, lon - dx)],
+                [Math.min(90, lat + dy), Math.min(180, lon + dx)]
+            ];
+            const zoom = map ? Math.max(0, Math.min(19, Math.round(map.getZoom()))) : 13 - Math.log2(radius / 8);
+            more.hidden = expand.hidden = search.hidden = true;
+            search.value = '';
+            list.replaceChildren();
+            results.clear();
+            notice('Ищем пункты выдачи…');
+            try {
+                const data = await request(state, 'map', {south, west, north, east, zoom}, signal);
+                if (signal.aborted || !alive()) return;
+                const groups = [];
+                for (const item of data.clusters || []) {
+                    const xy = coords(item.lat, item.lon);
+                    const values = Array.isArray(item.ids) ? item.ids.filter(v => v != null && v !== '').map(String) : [];
+                    if (!xy || (!values.length && !(item.count > 1))) continue;
+                    const distance = ((xy[0] - lat) / dy) ** 2 + ((xy[1] - lon) / dx) ** 2;
+                    groups.push({xy, distance, ids: values, count: item.count});
+                }
+                groups.sort((a, b) => a.distance - b.distance);
+                if (map) showClusters(groups);
+                ids = Array.from(new Set(groups.flatMap(g => g.ids)));
+                if (map && groups.length && !ids.length) return notice('Приблизьте карту, чтобы увидеть адреса.');
+                await loadPage();
+            } catch (e) {
+                if (signal.aborted || !alive()) return;
+                notice(e.message, true);
+                list.replaceChildren(button('Повторить поиск', refresh, 'link'));
+            }
+        }
+
+        async function open() {
+            try {
+                const check = await request(state, 'check', {}, life.signal);
+                if (!alive()) return;
+                state.emailRequired = !!check.emailRequired;
+                sync(state);
+                if (state.emailRequired && !property(state.form, state.cfg.emailId)?.value) {
+                    panel.prepend(element('div', 'hint', 'После выбора пункта заполните электронную почту в заказе. Она нужна для получения заказа без аккаунта Ozon.'));
+                }
+                notice('Загружаем пункты выдачи…');
+                const choose = center ? null : cityPicker();
+                try {
+                    api = await maps(state.cfg.key);
+                    if (!alive()) return;
+                    if (api) {
+                        canvas.hidden = false;
+                        map = new api.Map(canvas, {
+                            center: center || [61, 90], zoom: center ? 12 : 3,
+                            controls: choose ? ['zoomControl', 'searchControl'] : ['zoomControl']
+                        }, {autoFitToViewport: 'always'});
+                        if (choose) {
+                            if (!center && !pending) notice('Найдите город или укажите место на карте.');
+                            map.events.add('click', event => choose(coords(...event.get('coords'))));
+                            const control = map.controls?.get('searchControl');
+                            control?.events.add('resultselect', event => {
+                                control.getResult(event.get('index')).then(result => {
+                                    if (result?.geometry) choose(coords(...result.geometry.getCoordinates()));
+                                }, () => {});
+                            });
+                        }
+                        map.events.add('boundschange', () => {
+                            if (selecting || !center) return;
+                            clearTimeout(timer);
+                            pending?.abort();
+                            timer = setTimeout(refresh, 350);
+                        });
+                    }
+                } catch {
+                    map?.destroy();
+                    map = null;
+                    canvas.hidden = true;
+                }
+                if (center && (!pending || map)) await refresh();
+            } catch (e) {
+                if (alive()) notice(e.message, true);
+            }
+        }
+
+        dialog.addEventListener('close', close);
+        search.addEventListener('input', render);
+        if (dialog.showModal) dialog.showModal();
+        else dialog.setAttribute('open', '');
+        open();
+    }
+
+    const forms = new Map();
+    const widgets = new WeakMap();
+    function property(form, id) {
+        if (!/^[1-9]\d*$/.test(id || '')) return null;
+        return form.querySelector('[name="ORDER_PROP_' + id + '"], [name="ORDER_PROP_' + id + '[]"], #soa-property-' + id);
+    }
+
+    function sync(state, notify = false) {
+        const {form, cfg, point, tel} = state;
+        let hidden = form.querySelector('input[name="' + fieldName + '"]');
+        if (!hidden) {
+            hidden = element('input');
+            hidden.type = 'hidden';
+            hidden.name = fieldName;
+            form.append(hidden);
+        }
+        hidden.value = point ? String(point.id) : '';
+        for (const node of state.nodes) {
+            const widget = widgets.get(node);
+            if (!widget) continue;
+            if (widget.input.value !== tel) widget.input.value = tel;
+            const summary = point ? [point.name, point.address, point.eta].filter(Boolean).join(' · ') : 'Пункт выдачи не выбран';
+            if (widget.summary.textContent !== summary) widget.summary.textContent = summary;
+            widget.hint.hidden = !state.emailRequired || !!property(form, cfg.emailId)?.value;
+            const label = point ? 'Изменить пункт выдачи' : 'Выбрать пункт выдачи';
+            if (widget.open.textContent !== label) widget.open.textContent = label;
+        }
+        if (!point) return;
+        const address = property(form, cfg.addressId), contact = property(form, cfg.phoneId);
+        const changed = [];
+        if (address && address.value !== point.address) {
+            if (state.original === undefined) state.original = address.value;
+            address.value = point.address;
+            changed.push(address);
+        }
+        if (contact && phone(contact.value) !== phone(tel)) {
+            contact.value = tel;
+            changed.push(contact);
+        }
+        if (notify) for (const field of changed) {
+            field.dispatchEvent(new Event('input', {bubbles: true}));
+            field.dispatchEvent(new Event('change', {bubbles: true}));
+        }
+    }
+
+    function setPoint(state, point, notify) {
+        if (!point?.id || !point.address) return;
+        if (!phone(state.tel) && phone(point.phone)) state.tel = '+' + phone(point.phone);
+        if (typeof point.emailRequired === 'boolean') state.emailRequired = point.emailRequired;
+        state.point = point;
+        sync(state, notify);
+    }
+
+    function reset(state) {
+        state.close?.();
+        state.restore.abort();
+        const address = property(state.form, state.cfg.addressId);
+        if (state.point && address && address.value === state.point.address) address.value = state.original || '';
+        state.form.querySelector('input[name="' + fieldName + '"]')?.remove();
+        state.original = undefined;
+        state.point = null;
+    }
+
+    function changePhone(state, value) {
+        if (state.tel === value) return;
+        if (!phone(value) || phone(state.tel) !== phone(value)) {
+            state.emailRequired = false;
+            reset(state);
+        }
+        state.tel = value;
+        sync(state);
+    }
+
+    function mount(node, state) {
+        const previous = widgets.get(node);
+        if (previous?.state === state && node.contains(previous.input)) return;
+        const input = element('input', 'input');
+        input.type = 'tel';
+        input.autocomplete = 'tel';
+        input.maxLength = 24;
+        input.placeholder = '+7 (999) 000-00-00';
+        const label = element('label', 'label', 'Телефон получателя');
+        label.append(input);
+        const summary = element('div', 'status');
+        summary.setAttribute('role', 'status');
+        const hint = element('div', 'hint', 'Заполните электронную почту в контактных данных заказа для получения без аккаунта Ozon.');
+        const open = button('Выбрать пункт выдачи', () => {
+            if (state.close) return;
+            changePhone(state, input.value);
+            if (!phone(state.tel)) {
+                input.setCustomValidity('Введите номер телефона с кодом +7.');
+                input.reportValidity();
+                input.setCustomValidity('');
+                input.focus();
+                return;
+            }
+            state.restore.abort();
+            chooser(state);
+        });
+        input.addEventListener('input', () => {
+            input.setCustomValidity('');
+            changePhone(state, input.value);
+        });
+        input.addEventListener('keydown', event => {
+            if (event.key === 'Enter') { event.preventDefault(); open.click(); }
+        });
+        widgets.set(node, {state, input, summary, open, hint});
+        node.replaceChildren(label, summary, hint, open);
+    }
+
+    // Битрикс и Аспро заменяют блоки формы при пересчёте и могут выводить два описания.
+    function scan() {
+        const groups = new Map();
+        for (const node of document.querySelectorAll(marker)) {
+            const form = node.closest('form') || document.querySelector('#bx-soa-order-form,form[name="ORDER_FORM"]');
+            if (!form) continue;
+            if (!groups.has(form)) groups.set(form, []);
+            groups.get(form).push(node);
+        }
+        for (const [form, state] of forms) {
+            if (!form.isConnected) { reset(state); forms.delete(form); }
+            else if (!groups.has(form)) groups.set(form, []);
+        }
+        for (const [form, nodes] of groups) {
+            const checked = form.querySelector('input[name="DELIVERY_ID"]:checked, select[name="DELIVERY_ID"]')
+                || form.querySelector('input[type="hidden"][name="DELIVERY_ID"]');
+            const selected = checked?.value || (!form.querySelector('input[type="radio"][name="DELIVERY_ID"]') && nodes[0]?.dataset.delivery);
+            const active = nodes.filter(node => {
+                node.hidden = selected !== node.dataset.delivery;
+                return !node.hidden;
+            });
+            let state = forms.get(form);
+            if (!active.length && state && ((!checked && !nodes.length) || checked?.value === state.cfg.delivery)) {
+                state.nodes = [];
+                sync(state);
+                continue;
+            }
+            const cfg = active[0]?.dataset;
+            const location = cfg && (cfg.location || property(form, cfg.locationId)?.value || '');
+            const id = cfg && [cfg.delivery, cfg.site, cfg.revision, location, cfg.lat, cfg.lon, cfg.phoneId, cfg.addressId, cfg.emailId].join('|');
+            if (state && state.id !== id) {
+                reset(state);
+                forms.delete(form);
+                state = null;
+            }
+            if (!cfg) continue;
+            if (!state) {
+                const tel = property(form, cfg.phoneId)?.value || '';
+                state = {form, id, tel, cfg: {...cfg, location}, restore: new AbortController()};
+                forms.set(form, state);
+                request(state, 'restore', {}, state.restore.signal).then(({point}) => {
+                    if (!state.restore.signal.aborted && point && (!phone(state.tel) || phone(point.phone) === phone(state.tel))) {
+                        setPoint(state, point, false);
+                    }
+                }).catch(() => { /* При недоступной сессии доступен новый выбор. */ });
+            }
+            state.nodes = active.filter(node => node.dataset.delivery === cfg.delivery);
+            for (const node of state.nodes) mount(node, state);
+            sync(state);
+        }
+    }
+
+    let frame = 0;
+    function queue() {
+        if (!frame) frame = requestAnimationFrame(() => { frame = 0; scan(); });
+    }
+    function init() {
+        new MutationObserver(records => {
+            if (records.some(r => r.type === 'attributes' ? r.target.matches(marker) : !r.target.closest?.('.coz-dialog,' + marker))) queue();
+        }).observe(document.body, {
+            subtree: true, childList: true, attributeFilter: ['data-revision', 'data-location', 'data-delivery', 'data-lat', 'data-lon']
+        });
+        function updatePhone(event) {
+            for (const state of forms.values()) {
+                if (event.target === property(state.form, state.cfg.phoneId)) changePhone(state, event.target.value);
+            }
+        }
+        document.addEventListener('change', event => {
+            if (event.target.name === 'DELIVERY_ID') scan();
+            else { updatePhone(event); queue(); }
+        }, true);
+        document.addEventListener('input', updatePhone, true);
+        if (window.BX?.addCustomEvent) {
+            BX.addCustomEvent('onSaleComponentOrderShowAjaxAnswer', queue);
+            BX.addCustomEvent('onAjaxSuccess', queue);
+        }
+        scan();
+    }
+    if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init, {once: true});
+    else init();
+})();

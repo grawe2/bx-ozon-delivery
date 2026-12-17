@@ -1,0 +1,259 @@
+<?php
+declare(strict_types=1);
+
+// Standalone CLI regression tests. No Bitrix bootstrap, credentials or network.
+namespace Bitrix\Main {
+    if (PHP_SAPI !== 'cli' || defined('B_PROLOG_INCLUDED')) {
+        exit;
+    }
+
+    final class Application
+    {
+        public static function getConnection(): self { return new self(); }
+        public function lock(string $name, int $timeout): bool { return true; }
+        public function unlock(string $name): void {}
+    }
+}
+
+namespace Bitrix\Main\ORM\Data {
+    class DataManager
+    {
+        private static array $db = [];
+        public static function getByPrimary(int $id): object
+        {
+            return new class(self::$db[$id] ?? false) {
+                public function __construct(private array|false $row) {}
+                public function fetch(): array|false { return $this->row; }
+            };
+        }
+        public static function add(array $row): self
+        {
+            self::$db[$row['SHIPMENT_ID']] = $row;
+            return new self();
+        }
+        public static function update(int $id, array $update): self
+        {
+            self::$db[$id] = $update + self::$db[$id];
+            return new self();
+        }
+        public function isSuccess(): bool { return true; }
+    }
+}
+
+namespace Bitrix\Sale {
+    final class Shipment
+    {
+        public array $fields = [];
+        public function __construct(public int $account) {}
+        public function getField(string $name): string { return $this->fields[$name] ?? ''; }
+        public function isSystem(): bool { return false; }
+        public function getPrice(): float { return 49.90; }
+        public function setField(string $key, string $value): self { $this->fields[$key] = $value; return $this; }
+        public function isSuccess(): bool { return true; }
+        public function getWarningMessages(): array { return []; }
+    }
+
+    final class Order
+    {
+        public static self $instance;
+        public array $shipments = [];
+        public bool $paid = true;
+        public bool $saveFails = false;
+        public string $email = 'test@example.invalid';
+        public static function load(int $id): self { return self::$instance; }
+        public function getShipmentCollection(): self { return $this; }
+        public function getItemById(int $id): ?Shipment { return $this->shipments[$id] ?? null; }
+        public function isCanceled(): bool { return false; }
+        public function isPaid(): bool { return $this->paid; }
+        public function getCurrency(): string { return 'RUB'; }
+        public function getPrice(): float { return 149.90; }
+        public function getSumPaid(): float { return $this->paid ? 149.90 : 0; }
+        public function getPropertyCollection(): self { return $this; }
+        public function getPhone(): ?self { return null; }
+        public function getUserEmail(): self { return $this; }
+        public function getValue(): string { return $this->email; }
+        public function getItemByOrderPropertyCode(string $code): ?object
+        {
+            return $code === 'FIO' ? new class {
+                public function getValue(): string { return 'Тестов Иван'; }
+            } : null;
+        }
+        public function save(): self { return $this; }
+        public function isSuccess(): bool { return !$this->saveFails; }
+        public function getWarningMessages(): array { return []; }
+    }
+}
+
+namespace Chestnov\OzonDelivery {
+    use Bitrix\Sale\Order;
+    use Bitrix\Sale\Shipment;
+    use RuntimeException;
+
+    final class Api
+    {
+        public static array $requests = [];
+        public static array $queue = [];
+        public static function post(int $id, string $path, array $data, ?string $uuid = null): array
+        {
+            self::$requests[] = [$id, $path, $data, $uuid];
+            $answer = array_shift(self::$queue);
+            if (!$answer || $path !== $answer[0]) {
+                throw new \LogicException('Unexpected API request ' . $path);
+            }
+            if ($answer[1] instanceof RuntimeException) {
+                throw $answer[1];
+            }
+            return $answer[1];
+        }
+    }
+
+    final class Accounts
+    {
+        public static function get(int $id): array { return ['MODE' => $id === 1 ? 'seller' : 'business', 'SELLER_ID' => '77']; }
+    }
+    final class Checkout
+    {
+        public static function accountId(Shipment $s): int { return $s->account; }
+    }
+    final class Cargo
+    {
+        public static int $qty = 1;
+        public static function fromShipment(Shipment $shipment, int $account): array
+        {
+            return [[
+                'quantity' => self::$qty, 'offer_id' => 'ABC',
+                'price' => ['units' => '100', 'nanos' => 0],
+                'dimensions' => ['length_mm' => 200, 'width_mm' => 100, 'height_mm' => 50, 'weight_g' => 400],
+            ]];
+        }
+    }
+    final class Delivery
+    {
+        public static string $cutoff = '2027-01-03T11:00:00Z';
+
+        public static function checkout(int $id, array $items, string $point, string $phone): array
+        {
+            if ($id === 2) {
+                return Business::quote(Business::quoteRequest($items, (int)$point, $phone, 71), [
+                    'results' => [['request_id' => 1, 'posting' => [
+                        'estimated_delivery_days' => 1, 'cutoff_at' => self::$cutoff,
+                        'estimated_delivery_cost' => ['amount' => '125.20', 'currency_code' => 'RUB'],
+                        'estimated_insurance_cost' => ['amount' => '15.40', 'currency_code' => 'RUB'],
+                    ]]],
+                ]);
+            }
+            return ['email_required' => true];
+        }
+        public static function createPayload(int $orderId, array $items, array $checkout, array $buyer, float $price): array
+        {
+            return !empty($checkout['business']) ? Business::createPayload($orderId, $items, $checkout, $buyer)
+                : compact('orderId', 'items', 'checkout', 'buyer', 'price');
+        }
+    }
+
+    require __DIR__ . '/../lib/shipments.php';
+    require __DIR__ . '/../lib/orders.php';
+    require __DIR__ . '/../lib/phone.php';
+    require __DIR__ . '/../lib/business.php';
+
+    function check(bool $ok, string $message): void
+    {
+        if (!$ok) {
+            throw new \LogicException($message);
+        }
+    }
+    function rejected(callable $fn): void
+    {
+        try {
+            $fn();
+        } catch (RuntimeException) {
+            return;
+        }
+        throw new \LogicException('Expected an operation to be refused.');
+    }
+
+    $sale = Order::$instance = new Order();
+    $point = ['id' => '90', 'address' => 'ПВЗ', 'phone' => '+79990000000'];
+    foreach ([11 => 1, 12 => 2, 13 => 1, 14 => 1, 15 => 1] as $id => $account) {
+        $sale->shipments[$id] = new Shipment($account);
+        Shipments::bind(8, $id, $account, $point);
+    }
+    $row = Shipments::find(11);
+    $sale->paid = false;
+    rejected(fn() => Orders::preview($row));
+    $sale->paid = true;
+    $sale->email = '';
+    rejected(fn() => Orders::preview($row));
+    $sale->email = 'test@example.invalid';
+    $review = Orders::preview($row);
+    Cargo::$qty++;
+    rejected(fn() => Orders::create($row, $review['fingerprint']));
+    Cargo::$qty--;
+    check(!Api::$requests, 'No remote writes during preflight');
+    Api::$queue[] = ['/v2/order/create', ['order_number' => 'A-1', 'postings'=>['S-1','S-2']]];
+    Orders::create($row, $review['fingerprint']);
+    check(json_decode(Shipments::find(11)['POSTINGS'], true) === ['S-1','S-2'], 'Preserve Seller posting numbers');
+    check($sale->shipments[11]->getField('TRACKING_NUMBER') === 'A-1', 'Tracking number assigned');
+    check($sale->shipments[12]->getField('TRACKING_NUMBER') === '', 'Second shipment untouched');
+    check(Api::$requests[0][2]['checkout']['shipment_id'] === 11, 'Correct shipment in payload');
+    rejected(fn() => Shipments::change($row, 'CREATING'));
+    rejected(fn() => Orders::preview(Shipments::find(11)));
+    Shipments::bind(8, 11, 2, ['id' => '100']);
+    check(Shipments::find(11)['POINT_ID'] === '90', 'Cannot rebind a submitted shipment');
+    $choices = [
+        ['/v1/order/cancel/check', ['cancellable' => true]],
+        ['/v1/cancel-reason/list-by-order', ['reasons' => [['id' => 508, 'name' => 'Пример']]]],
+    ];
+    Api::$queue = $choices;
+    rejected(fn() => Orders::cancel(Shipments::find(11), 900));
+    Api::$queue = [...$choices, ['/v1/order/cancel', ['message' => 'ok']],
+        ['/v1/order/cancel/status', ['state' => 'На подтверждении']],
+        ['/v1/order/cancel/status', ['state' => 'Подтверждена']]];
+    Orders::cancel(Shipments::find(11), 508);
+    rejected(fn() => Orders::cancel(Shipments::find(11), 508));
+    Orders::refresh(Shipments::find(11));
+    check(Shipments::find(11)['STATE'] === 'CANCELLING', 'No premature cancellation');
+    Orders::refresh(Shipments::find(11));
+    check(Shipments::find(11)['STATE'] === 'CANCELLED', 'Confirmed seller cancellation');
+
+    $row = Shipments::find(12);
+    Api::$queue = [
+        ['/v1/order/create', ['order_number' => 'B-1', 'postings' => [['posting_number' => 'B-1-2']]]],
+        ['/v1/posting/approve', []],
+        ['/v1/posting/info', ['postings' => [['posting_number' => 'B-1-2', 'status' => 'ready_for_shipping']]]],
+        ['/v1/posting/cancel', []],
+        ['/v1/posting/info', ['postings' => [['posting_number' => 'B-1-2', 'status' => 'canceled']]]],
+    ];
+    $review = Orders::preview($row);
+    check($review['parcel']['cost']['amount'] === '125.20' && $review['parcel']['dimensions']['weight_g'] === 400,
+        'Quotes include the price and dimensions');
+    Delivery::$cutoff = '2027-01-04T11:00:00Z';
+    rejected(fn() => Orders::create($row, $review['fingerprint']));
+    Orders::create($row, Orders::preview($row)['fingerprint']);
+    check((bool)preg_match('/^[0-9a-f-]{36}$/D', end(Api::$requests)[3]), 'Business idempotency key');
+    Orders::approve(Shipments::find(12));
+    rejected(fn() => Orders::approve(Shipments::find(12)));
+    check(Shipments::find(12)['STATE'] === 'APPROVING', 'Wait for confirmation of assembly');
+    Orders::refresh(Shipments::find(12));
+    check(Shipments::find(12)['STATE'] === 'APPROVED', 'Ready to print a label');
+    Orders::cancel(Shipments::find(12), 0);
+    Orders::refresh(Shipments::find(12));
+    check(Shipments::find(12)['STATE'] === 'CANCELLED', 'Confirmed business cancellation');
+    foreach ([13 => new RuntimeException('Timeout'), 14 => ['message' => 'no order_number']] as $id => $failure) {
+        Api::$queue[] = ['/v2/order/create', $failure];
+        $row = Shipments::find($id);
+        rejected(fn() => Orders::create($row, Orders::preview($row)['fingerprint']));
+        check(Shipments::find($id)['STATE'] === 'UNCERTAIN', 'Ambiguous reply prevents re-submission');
+        rejected(fn() => Orders::preview(Shipments::find($id)));
+    }
+    $sale->saveFails = true;
+    Api::$queue[] = ['/v2/order/create', ['order_number' => 'A-2']];
+    $row = Shipments::find(15);
+    rejected(fn() => Orders::create($row, Orders::preview($row)['fingerprint']));
+    $sale->saveFails = false;
+    $sale->shipments[15] = new Shipment(1);
+    Orders::syncTracking(Shipments::find(15));
+    check($sale->shipments[15]->getField('TRACKING_NUMBER') === 'A-2', 'Local retry without duplicate');
+    check(Api::$queue === [] && count(Api::$requests) === 16, 'All requests match the expected routes');
+    echo "orders OK\n";
+}
