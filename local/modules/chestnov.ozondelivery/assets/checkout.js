@@ -86,6 +86,25 @@
         return loading;
     }
 
+    // При сбое геокодера оставляем координаты Битрикса или ручной поиск.
+    function geocodeCity(api, city, signal) {
+        if (!city || typeof api?.geocode !== 'function' || signal.aborted) return Promise.resolve(null);
+        return new Promise(resolve => {
+            const finish = xy => {
+                clearTimeout(timeout);
+                signal.removeEventListener('abort', cancel);
+                resolve(xy);
+            };
+            const cancel = () => finish(null);
+            const timeout = setTimeout(cancel, 3500);
+            signal.addEventListener('abort', cancel, {once: true});
+            Promise.resolve().then(() => api.geocode(city, {results: 1})).then(response => {
+                const xy = response?.geoObjects?.get(0)?.geometry?.getCoordinates();
+                finish(Array.isArray(xy) ? coords(xy[0], xy[1]) : null);
+            }).catch(cancel);
+        });
+    }
+
     function chooser(state) {
         const dialog = element('dialog', 'dialog');
         dialog.setAttribute('aria-label', 'Выбор пункта выдачи Ozon');
@@ -369,10 +388,16 @@
                     panel.prepend(element('div', 'hint', 'После выбора пункта заполните электронную почту в заказе. Она нужна для получения заказа без аккаунта Ozon.'));
                 }
                 notice('Загружаем пункты выдачи…');
+                api = await maps(state.cfg.key).catch(() => null);
+                if (!alive()) return;
+                if (api && state.cfg.city) {
+                    notice('Ищем город на Яндекс Картах…');
+                    const xy = await geocodeCity(api, state.cfg.city, life.signal);
+                    if (!alive()) return;
+                    if (xy) center = xy;
+                }
                 const choose = center ? null : cityPicker();
                 try {
-                    api = await maps(state.cfg.key);
-                    if (!alive()) return;
                     if (api) {
                         canvas.hidden = false;
                         map = new api.Map(canvas, {
@@ -553,7 +578,7 @@
             }
             const cfg = active[0]?.dataset;
             const location = cfg && (cfg.location || property(form, cfg.locationId)?.value || '');
-            const id = cfg && [cfg.delivery, cfg.site, cfg.revision, location, cfg.lat, cfg.lon, cfg.phoneId, cfg.addressId, cfg.emailId].join('|');
+            const id = cfg && [cfg.delivery, cfg.site, cfg.revision, location, cfg.city, cfg.lat, cfg.lon, cfg.phoneId, cfg.addressId, cfg.emailId].join('|');
             if (state && state.id !== id) {
                 reset(state);
                 forms.delete(form);
@@ -584,7 +609,7 @@
         new MutationObserver(records => {
             if (records.some(r => r.type === 'attributes' ? r.target.matches(marker) : !r.target.closest?.('.coz-dialog,' + marker))) queue();
         }).observe(document.body, {
-            subtree: true, childList: true, attributeFilter: ['data-revision', 'data-location', 'data-delivery', 'data-lat', 'data-lon']
+            subtree: true, childList: true, attributeFilter: ['data-revision', 'data-location', 'data-city', 'data-delivery', 'data-lat', 'data-lon']
         });
         function updatePhone(event) {
             for (const state of forms.values()) {

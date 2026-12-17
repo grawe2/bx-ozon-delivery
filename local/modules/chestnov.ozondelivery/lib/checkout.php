@@ -106,6 +106,37 @@ final class Checkout
         return ['', ''];
     }
 
+    /** Build the geocoder query from the Bitrix location tree, excluding street and address fields. */
+    private static function cityQuery(string $code): string
+    {
+        if ($code === '') {
+            return '';
+        }
+        try {
+            $path = LocationTable::getPathToNodeByCode($code, [
+                'select'=>['DEPTH_LEVEL', 'PLACE_NAME'=>'NAME.NAME', 'PLACE_TYPE'=>'TYPE.CODE'],
+                'filter'=>['=NAME.LANGUAGE_ID'=>'ru'],
+            ]);
+            $parts = [];
+            $locality = false;
+            while ($row = $path->fetch()) {
+                $type = (string)$row['PLACE_TYPE'];
+                $name = trim((string)$row['PLACE_NAME']);
+                $isTown = in_array($type, ['CITY', 'VILLAGE', 'TOWN', 'SETTLEMENT'], true);
+                if ($name === '' || (!$isTown && !in_array($type, ['COUNTRY', 'REGION', 'SUBREGION', 'DISTRICT'], true))) {
+                    continue;
+                }
+                $locality = $locality || $isTown;
+                $parts[(int)$row['DEPTH_LEVEL']] = $name;
+            }
+            ksort($parts, SORT_NUMERIC);
+            return $locality ? implode(', ', array_unique($parts)) : '';
+        } catch (\Throwable) {
+            // A missing location translation must not prevent checkout with Bitrix coordinates.
+            return '';
+        }
+    }
+
     private static function cities(string $query): array
     {
         $query = trim($query);
@@ -146,6 +177,7 @@ final class Checkout
         $state['until'] = time() + self::TTL;
         [$lat, $lon] = self::center($location);
         $attrs = compact('delivery','site','location','lat','lon','key');
+        $attrs['city'] = self::cityQuery($location);
         $attrs['revision'] = substr($hash, 0, 16);
         foreach ($props as $role=>$property) {
             $attrs[$role . '-id'] = $property ? (int)$property->getPropertyId() : 0;

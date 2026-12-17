@@ -142,6 +142,28 @@ namespace Bitrix\Sale\Delivery\Services {
 namespace Bitrix\Sale\Location {
     final class LocationTable
     {
+        public static function getPathToNodeByCode(string $code, array $query): \PickupRows
+        {
+            if (($query['filter']['=NAME.LANGUAGE_ID'] ?? '') !== 'ru') {
+                throw new \LogicException('Requested location language');
+            }
+            $region = ['DEPTH_LEVEL'=>2, 'PLACE_TYPE'=>'REGION', 'PLACE_NAME'=>'Свердловская область'];
+            $country = ['DEPTH_LEVEL'=>1, 'PLACE_TYPE'=>'COUNTRY', 'PLACE_NAME'=>'Россия'];
+            return new \PickupRows(match ($code) {
+                'EKB' => [
+                    ['DEPTH_LEVEL'=>4, 'PLACE_TYPE'=>'STREET', 'PLACE_NAME'=>'Улица покупателя'],
+                    ['DEPTH_LEVEL'=>3, 'PLACE_TYPE'=>'CITY', 'PLACE_NAME'=>'Екатеринбург'],
+                    $region, $country,
+                ],
+                'VLG' => [
+                    $country, $region,
+                    ['DEPTH_LEVEL'=>3, 'PLACE_TYPE'=>'VILLAGE', 'PLACE_NAME'=>'Село "Новое"'],
+                ],
+                'REG' => [$country, $region],
+                default => [],
+            });
+        }
+
         public static function getList(array $query): \PickupRows
         {
             return new \PickupRows(($query['filter']['=CODE'] ?? '') === 'EKB'
@@ -329,10 +351,19 @@ namespace Chestnov\OzonDelivery {
     blocked('restore');
     refused($new);
     same(count((new Handler($connection, 'USD'))->calculate($shipment)->errors), 1);
+    $order->props['LOCATION']->value = 'REG';
+    same(str_contains($handler->calculate($shipment)->description, 'data-city=""'), true);
+    $order->props['LOCATION']->value = 'VLG';
+    $village = $handler->calculate($shipment)->description;
+    same(str_contains($village, 'data-city="Россия, Свердловская область, Село &quot;Новое&quot;"'), true);
+    same(str_contains($village, 'data-lat=""'), true);
+    $order->props['LOCATION']->value = 'EKB';
     $calc = $handler->calculate($shipment);
     same($calc->errors, []);
     same($calc->price, 125.45);
+    same(str_contains($calc->description, 'Улица покупателя'), false);
     foreach (['class="chestnov-ozon"', 'data-delivery="123"', 'data-site="s1"', 'data-location="EKB"',
+              'data-city="Россия, Свердловская область, Екатеринбург"',
               'data-phone-id="11"', 'data-email-id="12"', 'data-address-id="13"', 'data-location-id="14"',
               'data-key="A&quot;&amp;B"', 'data-lat="56.84"', 'data-lon="60.6"'] as $attribute) {
         same(str_contains($calc->description, $attribute), true);

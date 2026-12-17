@@ -31,7 +31,7 @@ class Handler extends Base
             'ITEMS' => [
                 'ACCOUNT_ID' => ['TYPE'=>'ENUM', 'NAME'=>'Кабинет Ozon', 'OPTIONS'=>$choices, 'REQUIRED'=>'Y', 'DEFAULT'=>'0'],
                 'PRICE' => ['TYPE'=>'NUMBER', 'NAME'=>'Стоимость для покупателя, ₽', 'MIN'=>0, 'STEP'=>'0.01', 'DEFAULT'=>0],
-                'YANDEX_KEY' => ['TYPE'=>'STRING', 'NAME'=>'Публичный ключ Яндекс Карт 2.1 (без ключа доступен список)', 'DEFAULT'=>''],
+                'YANDEX_KEY' => ['TYPE'=>'STRING', 'NAME'=>'Ключ JavaScript API Яндекс Карт 2.1 для карты и поиска города', 'DEFAULT'=>''],
             ],
         ]];
     }

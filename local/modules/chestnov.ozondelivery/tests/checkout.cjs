@@ -16,7 +16,7 @@ async function run(browser) {
     const page = await browser.newPage({viewport: {width: 350, height: 695}, serviceWorkers: 'block'});
     page.setDefaultTimeout(4500);
     const calls = [], errors = [];
-    let saved = null, reject = false;
+    let saved = null, reject = false, expectedCenter = [55.75, 37.6];
     page.on('pageerror', err => errors.push(err.message));
     await page.route('**/*', async route => {
         const req = route.request();
@@ -44,10 +44,14 @@ async function run(browser) {
                     {name: 'Город без координат', lat: null, lon: null}
                 ] : [];
                 break;
-            case 'map':
-                assert(+body.south < 55.75 && +body.north > 55.75 && +body.west < 37.6 && +body.east > 37.6);
-                json.clusters = [{lat: 55.74, lon: 37.6, count: 21, ids: Array.from({length: 21}, (_, i) => String(i + 1))}];
+            case 'map': {
+                const [lat, lon] = expectedCenter;
+                assert(+body.south < lat && +body.north > lat && +body.west < lon && +body.east > lon);
+                assert(Math.abs((+body.south + +body.north) / 2 - lat) < 0.00001);
+                assert(Math.abs((+body.west + +body.east) / 2 - lon) < 0.00001);
+                json.clusters = [{lat, lon, count: 21, ids: Array.from({length: 21}, (_, i) => String(i + 1))}];
                 break;
+            }
             case 'points':
                 assert(JSON.parse(body.ids).length <= 20);
                 json.points = JSON.parse(body.ids).map(point);
@@ -64,8 +68,13 @@ async function run(browser) {
         await route.fulfill({json});
     });
 
-    async function init(withCenter = true) {
+    async function init(withCenter = true, cityName = '') {
         await page.goto('https://checkout.invalid/');
+        if (cityName) {
+            await page.locator('.chestnov-ozon').evaluateAll((nodes, name) => {
+                for (const node of nodes) node.dataset.city = name;
+            }, cityName);
+        }
         if (!withCenter) {
             await page.locator('.chestnov-ozon').evaluateAll(nodes => nodes.forEach(node => {
                 node.dataset.lat = '';
@@ -123,26 +132,47 @@ async function run(browser) {
     await page.locator('[name=ORDER_PROP_1]').fill('+79995552324');
     assert.equal(await hidden.inputValue(), '');
     assert.equal(await phone.inputValue(), '+79995552324');
-    async function mockMap() {
-        await page.evaluate(() => {
-        window.ymaps = {
-            ready: callback => callback(),
-            Map: class {
-                constructor(target) {
-                    this.geoObjects = {removeAll() {}, add() { target.textContent = 'Метка'; }};
-                    this.events = {add(name, cb) {
-                        if (name === 'click') target.onclick = () => cb({get: () => [55.75, 37.6]});
+    const msk = 'Россия, Москва', ekb = 'Россия, Свердловская область, Екатеринбург';
+    const geocodes = {[msk]: [55.7631, 37.6246], [ekb]: [56.838, 60.605]};
+    async function mockMap(mode = 'off') {
+        await page.evaluate(({mode, geocodes}) => {
+            window.geocoded = [];
+            window.centers = [];
+            window.ymaps = {
+                ready: callback => callback(),
+                Map: class {
+                    constructor(target, options) {
+                        this.center = options.center;
+                        window.centers.push(this.center);
+                        this.geoObjects = {removeAll() {}, add() { target.textContent = 'Метка'; }};
+                        this.events = {add(name, cb) {
+                            if (name === 'click') target.onclick = () => cb({get: () => [55.75, 37.6]});
+                        }};
+                    }
+                    setCenter(xy) { window.recentered = this.center = xy; }
+                    getCenter() { return this.center; }
+                    getBounds() {
+                        const [lat, lon] = this.center;
+                        return [[lat - 0.1, lon - 0.1], [lat + 0.1, lon + 0.1]];
+                    }
+                    getZoom() { return 12; }
+                    destroy() { window.destroyed = true; }
+                },
+                Placemark: class { constructor() { this.events = {add() {}}; } }
+            };
+            if (mode !== 'off') {
+                window.ymaps.geocode = async query => {
+                    window.geocoded.push(query);
+                    if (mode === 'error') throw new Error('Геокодер недоступен');
+                    if (mode === 'pending') await new Promise(resolve => { window.finishGeocode = resolve; });
+                    const xy = mode === 'empty' ? null : geocodes[query];
+                    return {geoObjects: {
+                        getLength: () => xy ? 1 : 0,
+                        get: index => index === 0 && xy ? {geometry: {getCoordinates: () => xy}} : undefined
                     }};
-                }
-                setCenter(xy) { window.recentered = xy; }
-                getCenter() { return [55.75, 37.6]; }
-                getBounds() { return [[55.65, 37.5], [55.85, 37.7]]; }
-                getZoom() { return 12; }
-                destroy() { window.destroyed = true; }
-            },
-            Placemark: class { constructor() { this.events = {add() {}}; } }
-        };
-        });
+                };
+            }
+        }, {mode, geocodes});
     }
     await mockMap();
     await open.click();
@@ -196,8 +226,85 @@ async function run(browser) {
     assert.deepEqual(await page.evaluate(() => window.recentered), [55.75, 37.6]);
     await page.keyboard.press('Escape');
     await page.locator('dialog').waitFor({state: 'detached'});
+
+    // Проверяем координаты фактического запроса ПВЗ, а не только вызов геокодера.
+    async function openWithGeocoder(mode, withCenter) {
+        await init(withCenter, msk);
+        await mockMap(mode);
+        await phone.fill('79995552323');
+        await open.click();
+    }
+    async function closeDialog() {
+        await page.getByRole('button', {name: 'Закрыть', exact: true}).click();
+        await page.locator('dialog').waitFor({state: 'detached'});
+    }
+    const pin = page.locator('.coz-map').filter({hasText: 'Метка'});
+    expectedCenter = geocodes[msk];
+    await openWithGeocoder('success', true);
+    await pin.waitFor();
+    assert.deepEqual(await page.evaluate(() => window.geocoded), [msk]);
+    assert.deepEqual(await page.evaluate(() => window.centers), [expectedCenter]);
+    assert(!await city.isVisible());
+    await closeDialog();
+
+    // Битрикс обновляет адрес заказа без перезагрузки страницы.
+    expectedCenter = geocodes[ekb];
+    await page.locator('[name=ORDER_PROP_3]').fill('EKB');
+    const restored = page.waitForRequest(req => {
+        const fields = new URLSearchParams(req.postData() || '');
+        return fields.get('action') === 'restore' && fields.get('location') === 'EKB';
+    }, {timeout: 4500});
+    await page.locator('.chestnov-ozon').evaluateAll((nodes, name) => nodes.forEach(node => {
+        Object.assign(node.dataset, {location: 'EKB', city: name, lat: '', lon: ''});
+    }), ekb);
+    await restored;
+    await phone.fill('79995552323');
+    await open.click();
+    await pin.waitFor();
+    assert.deepEqual(await page.evaluate(() => window.geocoded), [msk, ekb]);
+    assert.deepEqual(await page.evaluate(() => window.centers.at(-1)), expectedCenter);
+    assert.equal(calls.filter(c => c.action === 'map').at(-1).location, 'EKB');
+    await closeDialog();
+
+    // Если Яндекс не вернул координаты, приоритет у Битрикса, затем у ручного поиска.
+    expectedCenter = [55.75, 37.6];
+    for (const mode of ['empty', 'error']) {
+        await openWithGeocoder(mode, true);
+        await pin.waitFor();
+        assert.deepEqual(await page.evaluate(() => window.geocoded), [msk]);
+        assert.deepEqual(await page.evaluate(() => window.centers), [expectedCenter]);
+        await closeDialog();
+    }
+    // Медленный ответ не сдвигает уже открытую карту с резервного центра.
+    await openWithGeocoder('pending', true);
+    await pin.waitFor({timeout: 7000});
+    assert.deepEqual(await page.evaluate(() => window.centers), [expectedCenter]);
+    await page.evaluate(async () => {
+        window.finishGeocode();
+        await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    });
+    assert.deepEqual(await page.evaluate(() => window.centers), [expectedCenter]);
+    await closeDialog();
+    const beforeFallback = mapRequests();
+    await openWithGeocoder('empty', false);
+    await city.waitFor();
+    assert.deepEqual(await page.evaluate(() => window.geocoded), [msk]);
+    assert.equal(mapRequests(), beforeFallback);
+    await closeDialog();
+
+    // Закрытый диалог не должен оживать после запоздалого ответа Яндекса.
+    await openWithGeocoder('pending', true);
+    await page.waitForFunction(() => typeof window.finishGeocode === 'function');
+    await closeDialog();
+    await page.evaluate(async () => {
+        window.finishGeocode();
+        await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    });
+    assert.deepEqual(await page.evaluate(() => window.centers), []);
+    assert.equal(await page.locator('dialog').count(), 0);
+    assert.equal(mapRequests(), beforeFallback);
     assert.deepEqual(errors, []);
-    console.log('OK: список, карта, проверка, ошибка, выбор, телефон, адрес, AJAX, сессия, город, корзина и смена доставки.');
+    console.log('OK: список, карта, проверка, выбор, телефон, адрес, AJAX, сессия, корзина, Яндекс, смена города и резервный поиск.');
 }
 
 (async () => {
