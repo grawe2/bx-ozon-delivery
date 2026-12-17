@@ -2,7 +2,7 @@
 
 Модуль `chestnov.ozondelivery` добавляет выбор пункта выдачи Ozon при оформлении заказа. В административной части магазина можно проверить оплаченную отгрузку, создать заказ в Ozon, записать его номер и запросить отмену.
 
-**[Скачать ZIP](https://github.com/grawe2/bx-ozon-delivery/archive/refs/heads/ozon-delivery.zip)** · [Подробная инструкция](local/modules/chestnov.ozondelivery/README.md) · [Исходный код](local/modules/chestnov.ozondelivery)
+[Подробная инструкция](local/modules/chestnov.ozondelivery/README.md) · [Исходный код](local/modules/chestnov.ozondelivery)
 
 ## Какой режим выбрать
 
@@ -15,7 +15,13 @@
 
 ## Установка
 
-1. Скачайте и распакуйте архив. Откройте каталог внутри него и скопируйте папку `local/modules/chestnov.ozondelivery` в одноимённый путь в корне сайта. Папку `tests` на рабочий сервер переносить не нужно.
+Клонируйте репозиторий в отдельный каталог вне корня сайта.
+
+```bash
+git clone --branch ozon-delivery --single-branch https://github.com/grawe2/bx-ozon-delivery.git
+```
+
+1. Из каталога `bx-ozon-delivery` скопируйте папку `local/modules/chestnov.ozondelivery` в одноимённый путь в корне сайта. Папку `tests` на рабочий сервер переносить не нужно.
 2. Проверьте, что используются PHP 8.2+ x64, OpenSSL, mbstring, UTF-8 и HTTPS. Настройте постоянный ключ шифрования по [инструкции](local/modules/chestnov.ozondelivery/README.md).
 3. В админке Битрикса откройте «Маркетплейс → Установленные решения» и установите «Ozon Доставка» от Chestnov.
 4. В разделе «Магазин → Ozon Доставка → Подключения» добавьте свой кабинет. Создайте службу «Ozon Доставка (Chestnov)», выберите кабинет и укажите тариф в рублях.
