@@ -24,11 +24,23 @@ header('Referrer-Policy: no-referrer');
 header('Cache-Control: private, no-store');
 $request = Context::getCurrent()->getRequest();
 $esc = static fn($value): string => htmlspecialchars((string)$value, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
-$url = static fn(array $params = []): string => '/bitrix/admin/chestnov_ozon_orders.php?'
-    . http_build_query(['lang' => LANGUAGE_ID] + $params);
 $orderId = max(0, (int)$request->getQuery('order_id'));
 $shipmentId = max(0, (int)$request->getQuery('shipment_id'));
 $page = max(1, (int)$request->getQuery('page'));
+$popup = $request->getQuery('popup') === 'Y';
+if ($popup) {
+    $APPLICATION->RestartBuffer();
+    header('Content-Type: text/html; charset=UTF-8');
+    header('X-Content-Type-Options: nosniff');
+    if (!$orderId || !$request->isAjaxRequest()) {
+        http_response_code(400);
+        exit;
+    }
+}
+$scope = $popup ? ['popup' => 'Y', 'order_id' => $orderId] : [];
+$url = static fn(array $params = []): string => '/bitrix/admin/chestnov_ozon_orders.php?'
+    . http_build_query(['lang' => LANGUAGE_ID] + $scope + $params);
+$updated = false;
 $row = null;
 $list = null;
 $message = '';
@@ -103,6 +115,7 @@ try {
             default:
                 throw new RuntimeException('Неизвестное действие.');
         }
+        $updated = in_array($action, ['create', 'cancel', 'sync', 'approve', 'refresh'], true);
     }
     if (!$shipmentId) {
         $list = Shipments::page($orderId, $page);
@@ -119,32 +132,34 @@ if ($row && $request->isPost()) {
         $error = 'Не удалось обновить состояние. Проверьте кабинет Ozon перед повтором.';
     }
 }
-$APPLICATION->SetTitle($row ? 'Ozon Доставка · отгрузка №' . $shipmentId : 'Ozon Доставка · заказы');
-require $_SERVER['DOCUMENT_ROOT'] . '/bitrix/modules/main/include/prolog_admin_after.php';
+if (!$popup) {
+    $APPLICATION->SetTitle($row ? 'Ozon Доставка · отгрузка №' . $shipmentId : 'Ozon Доставка · заказы');
+    require $_SERVER['DOCUMENT_ROOT'] . '/bitrix/modules/main/include/prolog_admin_after.php';
+    echo '<link rel="stylesheet" href="/local/modules/chestnov.ozondelivery/assets/admin-orders.css">';
+}
 $state = static fn(array $data): string => Orders::STATES[$data['STATE']] ?? 'Требуется проверка';
 ?>
-<style>
-.ch-oz-orders{max-width:1180px}.ch-oz-orders form{display:inline-block;margin:0 12px 12px 0}
-.ch-oz-orders table{border-collapse:collapse;width:100%;margin:16px 0;background:#fff}
-.ch-oz-orders td,.ch-oz-orders th{padding:12px;border:1px solid #dfe5e7;text-align:left}
-.ch-oz-orders th{background:#edf3f5}.ch-oz-orders .ch-oz-card{background:white;padding:18px;margin:16px 0}
-.ch-oz-orders label{display:block;margin:10px 0}.ch-oz-orders .ch-oz-warning{color:#982600}
-</style>
-<div class="ch-oz-orders">
-<a href="<?= $esc($url()) ?>">Все отгрузки Ozon</a>
-<?php if ($orderId): ?>
-    · <a href="/bitrix/admin/sale_order_view.php?ID=<?= $orderId ?>&amp;lang=<?= $esc(LANGUAGE_ID) ?>">Заказ №<?= $orderId ?> в Битриксе</a>
+<div class="ch-oz-orders" data-order-id="<?= $orderId ?>" data-shipment-id="<?= $shipmentId ?>" data-updated="<?= $updated ? 'Y' : 'N' ?>">
+<?php if (!$popup): ?>
+    <a href="<?= $esc($url()) ?>">Все отгрузки Ozon</a>
+    <?php if ($orderId): ?>
+        · <a href="/bitrix/admin/sale_order_view.php?ID=<?= $orderId ?>&amp;lang=<?= $esc(LANGUAGE_ID) ?>">Заказ №<?= $orderId ?> в Битриксе</a>
+    <?php endif; ?>
+<?php elseif ($shipmentId): ?>
+    <a href="<?= $esc($url()) ?>">← Отгрузки заказа №<?= $orderId ?></a>
 <?php endif; ?>
 <?php if ($error): ?><p role="alert" class="ch-oz-warning"><?= $esc($error) ?></p><?php endif; ?>
-<?php if ($message): ?><p role="status"><?= $esc($message) ?></p><?php endif; ?>
+<?php if ($message): ?><p role="status" class="ch-oz-success"><?= $esc($message) ?></p><?php endif; ?>
 <?php if ($list): ?>
     <p>Найдено отгрузок — <?= (int)$list['total'] ?></p>
+    <?php if (!$popup): ?>
     <form method="get" action="/bitrix/admin/chestnov_ozon_orders.php">
         <input type="hidden" name="lang" value="<?= $esc(LANGUAGE_ID) ?>">
         <label>ID заказа Битрикса <input type="number" min="1" name="order_id" value="<?= $orderId ?: '' ?>"></label>
         <button type="submit" class="adm-btn">Найти</button>
     </form>
-    <table><thead><tr><th>Заказ</th><th>Отгрузка</th><th>Пункт выдачи</th><th>Номер Ozon</th><th>Состояние</th></tr></thead>
+    <?php endif; ?>
+    <div class="ch-oz-table"><table><thead><tr><th>Заказ</th><th>Отгрузка</th><th>Пункт выдачи</th><th>Номер Ozon</th><th>Состояние</th></tr></thead>
     <tbody>
     <?php foreach ($list['rows'] as $entry): ?>
         <tr><td>№<?= (int)$entry['ORDER_ID'] ?></td>
@@ -152,7 +167,7 @@ $state = static fn(array $data): string => Orders::STATES[$data['STATE']] ?? 'Т
             <td><?= $esc($entry['ADDRESS'] ?: $entry['POINT_ID']) ?></td>
             <td><?= $esc($entry['OZON_NUMBER'] ?: '—') ?></td><td><?= $esc($state($entry)) ?></td></tr>
     <?php endforeach; ?>
-    </tbody></table>
+    </tbody></table></div>
     <?php if ($list['page'] > 1): ?><a href="<?= $esc($url(['order_id' => $orderId, 'page' => $list['page'] - 1])) ?>">← Назад</a><?php endif; ?>
     Страница <?= $list['page'] ?> из <?= $list['pages'] ?>
     <?php if ($list['page'] < $list['pages']): ?><a href="<?= $esc($url(['order_id' => $orderId, 'page' => $list['page'] + 1])) ?>">Вперёд →</a><?php endif; ?>
@@ -160,7 +175,7 @@ $state = static fn(array $data): string => Orders::STATES[$data['STATE']] ?? 'Т
     $business = $row['MODE'] === 'business';
     $postings = json_decode((string)$row['POSTINGS'], true) ?: [];
     $begin = static function (string $operation) use ($row, $shipmentId, $esc, $url) {
-        echo '<form method="post" action="' . $esc($url(['shipment_id' => $shipmentId])) . '">',
+        echo '<form method="post" data-operation="' . $esc($operation) . '" action="' . $esc($url(['shipment_id' => $shipmentId])) . '">',
             bitrix_sessid_post(),
             '<input type="hidden" name="shipment_id" value="', $shipmentId, '">',
             '<input type="hidden" name="revision" value="', (int)$row['REVISION'], '">',
@@ -178,7 +193,9 @@ $state = static fn(array $data): string => Orders::STATES[$data['STATE']] ?? 'Т
     };
 ?>
     <div class="ch-oz-card">
-        <strong><?= $esc($state($row)) ?></strong>
+        <div class="ch-oz-card-title"><strong>Отгрузка №<?= $shipmentId ?></strong>
+            <span class="ch-oz-state"><?= $esc($state($row)) ?></span>
+        </div>
         <p>Кабинет №<?= (int)$row['ACCOUNT_ID'] ?> · ПВЗ <?= $esc($row['POINT_ID']) ?> · <?= $esc($row['NAME']) ?></p>
         <p><?= $esc($row['ADDRESS']) ?> <?= $esc($row['ETA']) ?></p>
         <?php if ($row['OZON_NUMBER']): ?>
@@ -248,7 +265,16 @@ $state = static fn(array $data): string => Orders::STATES[$data['STATE']] ?? 'Т
             $actionButton('refresh', $business ? 'Проверить отправление' : 'Проверить статус отмены');
         }
     endif; ?>
-    <p>Отмена в Ozon не изменяет заказ Битрикса. Возвращайте средства только после подтверждения отмены.</p>
+    <?php if ($preview || is_array($reasons) || $showApproval): ?>
+        <a class="ch-oz-back" href="<?= $esc($url(['shipment_id' => $shipmentId])) ?>">Вернуться без изменений</a>
+    <?php endif; ?>
+    <?php if (!empty($row['OZON_NUMBER'])): ?>
+        <p class="ch-oz-footnote">Отмена в Ozon не изменяет заказ Битрикса. Возвращайте средства только после подтверждения отмены.</p>
+    <?php endif; ?>
 <?php endif; ?>
 </div>
-<?php require $_SERVER['DOCUMENT_ROOT'] . '/bitrix/modules/main/include/epilog_admin.php'; ?>
+<?php
+if ($popup) {
+    exit;
+}
+require $_SERVER['DOCUMENT_ROOT'] . '/bitrix/modules/main/include/epilog_admin.php';

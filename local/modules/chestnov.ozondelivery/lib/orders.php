@@ -4,6 +4,7 @@ declare(strict_types=1);
 namespace Chestnov\OzonDelivery;
 
 use Bitrix\Main\Context;
+use Bitrix\Main\Page\Asset;
 use Bitrix\Sale\Order;
 use Bitrix\Sale\Shipment;
 use RuntimeException;
@@ -38,10 +39,15 @@ final class Orders
             if (!$rows) {
                 return;
             }
+            $assets = Asset::getInstance();
+            $assets->addCss('/local/modules/chestnov.ozondelivery/assets/admin-orders.css');
+            $assets->addJs('/local/modules/chestnov.ozondelivery/assets/admin-orders.js');
             $items[] = [
                 'TEXT' => 'Ozon Доставка',
+                'TITLE' => 'Управление отправлениями Ozon для заказа №' . $id,
                 'LINK' => '/bitrix/admin/chestnov_ozon_orders.php?lang=' . rawurlencode(LANGUAGE_ID)
-                    . '&order_id=' . $id . (count($rows) === 1 ? '&shipment_id=' . (int)$rows[0]['SHIPMENT_ID'] : ''),
+                    . '&order_id=' . $id . (count($rows) === 1 ? '&shipment_id=' . (int)$rows[0]['SHIPMENT_ID'] : '')
+                    . '&from_order=Y',
             ];
         } catch (Throwable) {
             // A missing module table must never interrupt the standard sale order screen.

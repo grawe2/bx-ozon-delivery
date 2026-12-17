@@ -7,6 +7,14 @@ namespace Bitrix\Main {
         exit;
     }
 
+    final class Context
+    {
+        public static int $orderId = 8;
+        public static function getCurrent(): self { return new self(); }
+        public function getRequest(): self { return $this; }
+        public function getQuery(string $key): int { return $key === 'ID' ? self::$orderId : 0; }
+    }
+
     final class Application
     {
         public static function getConnection(): self { return new self(); }
@@ -15,10 +23,32 @@ namespace Bitrix\Main {
     }
 }
 
+namespace Bitrix\Main\Page {
+    final class Asset
+    {
+        public static array $files = [];
+        public static function getInstance(): self { return new self(); }
+        public function addJs(string $file): void { self::$files[] = $file; }
+        public function addCss(string $file): void { self::$files[] = $file; }
+    }
+}
+
 namespace Bitrix\Main\ORM\Data {
     class DataManager
     {
         private static array $db = [];
+        public static function getCount(array $filter): int
+        {
+            return count(self::getList(['filter'=>$filter])->fetchAll());
+        }
+        public static function getList(array $params): object
+        {
+            $id = $params['filter']['=ORDER_ID'];
+            return new class(array_values(array_filter(self::$db, fn($row) => $row['ORDER_ID'] === $id))) {
+                public function __construct(private array $rows) {}
+                public function fetchAll(): array { return $this->rows; }
+            };
+        }
         public static function getByPrimary(int $id): object
         {
             return new class(self::$db[$id] ?? false) {
@@ -178,6 +208,42 @@ namespace Chestnov\OzonDelivery {
         $sale->shipments[$id] = new Shipment($account);
         Shipments::bind(8, $id, $account, $point);
     }
+    define('LANGUAGE_ID', 'ru');
+    $APPLICATION = new class {
+        public string $page = 'sale_order_view.php';
+        public function GetCurPage(): string { return '/bitrix/admin/' . $this->page; }
+    };
+    $USER = new class {
+        public bool $admin = false;
+        public function IsAdmin(): bool { return $this->admin; }
+    };
+    $menu = [];
+    Orders::onAdminContextMenuShow($menu);
+    $USER->admin = true;
+    $APPLICATION->page = 'sale_order.php';
+    Orders::onAdminContextMenuShow($menu);
+    $APPLICATION->page = 'sale_order_view.php';
+    \Bitrix\Main\Context::$orderId = 99;
+    Orders::onAdminContextMenuShow($menu);
+    check(!$menu && !\Bitrix\Main\Page\Asset::$files, 'No popup outside linked admin orders');
+    \Bitrix\Main\Context::$orderId = 8;
+    Orders::onAdminContextMenuShow($menu);
+    check(count($menu) === 1 && $menu[0]['LINK'] === '/bitrix/admin/chestnov_ozon_orders.php?lang=ru&order_id=8&from_order=Y',
+        'Several shipments open a list for this order');
+    check(\Bitrix\Main\Page\Asset::$files === [
+        '/local/modules/chestnov.ozondelivery/assets/admin-orders.css',
+        '/local/modules/chestnov.ozondelivery/assets/admin-orders.js',
+    ], 'Order assets');
+    foreach (\Bitrix\Main\Page\Asset::$files as $asset) {
+        check(is_file(dirname(__DIR__) . '/assets/' . basename($asset)), 'Missing dialog asset');
+    }
+    $menu = [];
+    Shipments::bind(9, 16, 1, $point);
+    $APPLICATION->page = 'sale_order_edit.php';
+    \Bitrix\Main\Context::$orderId = 9;
+    Orders::onAdminContextMenuShow($menu);
+    check(count($menu) === 1 && str_contains($menu[0]['LINK'], '&order_id=9&shipment_id=16&from_order=Y'),
+        'A single shipment opens directly on the edit screen');
     $row = Shipments::find(11);
     $sale->paid = false;
     rejected(fn() => Orders::preview($row));
