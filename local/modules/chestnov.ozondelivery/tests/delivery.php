@@ -103,5 +103,12 @@ check($parcel['declared_value']['amount'] === '104.55' && $parcel['shipment_meth
 check($parcel['dimensions'] === ['weight_g'=>120,'length_mm'=>21,'width_mm'=>6,'height_mm'=>10], 'Stacking');
 check($payload['recipient']['phone_number'] === '+79995552323' && $payload['order_external_id']==='3-21', 'Business recipient');
 check($parcel['cutoff_at'] === '2027-01-01T10:00:00Z' && $quote['eta'] === '2 дн.', 'Business ETA');
+check(Business::tariff(['cost'=>['amount'=>'1250.50','currency_code'=>'RUB']]) === 125050, 'Ozon fee');
+check(Business::tariff(['cost'=>['amount'=>'0','currency_code'=>'RUB']]) === 0, 'Free delivery');
+foreach (['', '-1', 'xx', '12.321'] as $bad) {
+    denied(fn()=>Business::tariff(['cost'=>['amount'=>$bad,'currency_code'=>'RUB']]));
+}
+denied(fn()=>Business::tariff(['cost'=>['amount'=>'5','currency_code'=>'USD']]));
+denied(fn()=>Business::tariff([]));
 denied(fn()=>Business::quote($quote['request'], ['results'=>[['request_id'=>1,'error'=>['code'=>'no_route']]]]));
 echo "OK delivery: mapping, split integrity, prices, recipient, availability, packaging and payloads\n";

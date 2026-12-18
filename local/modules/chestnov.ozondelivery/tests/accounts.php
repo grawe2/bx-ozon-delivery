@@ -6,6 +6,18 @@ namespace {
     if (PHP_SAPI !== 'cli' || defined('B_PROLOG_INCLUDED')) {
         exit;
     }
+    final class CEventLog
+    {
+        public static array $events = [];
+        public static function Add(array $fields): void { self::$events[] = $fields; }
+    }
+}
+
+namespace Bitrix\Main\Config {
+    final class Option
+    {
+        public static function get(string $module, string $key, string $default): string { return $default; }
+    }
 }
 
 namespace Bitrix\Main {
@@ -91,6 +103,7 @@ namespace Chestnov\OzonDelivery {
         public static function reset(int $id): void { self::$reset = $id; }
     }
 
+    require __DIR__ . '/../lib/audit.php';
     require __DIR__ . '/../lib/api.php';
     require __DIR__ . '/../lib/accounts.php';
     function check(bool $ok, string $test): void
@@ -172,6 +185,10 @@ namespace Chestnov\OzonDelivery {
     fails(fn() => Api::post(2, '/v1/posting/info', []), 'HTTP 307');
     fails(fn() => Api::label(2, 'x'), 'PDF');
     check(!HttpClient::$replies, 'Expected exactly the prepared requests');
+    $audit = json_encode(\CEventLog::$events, JSON_UNESCAPED_SLASHES);
+    check(str_contains($audit, '/v1/order/create') && str_contains($audit, 'HTTP_401')
+        && !str_contains($audit, 'NOT_FOR_CLIENT') && !str_contains($audit, $access)
+        && !str_contains($audit, $uuid) && !str_contains($audit, '/v1/delivery/map'), 'Only operation names and status in log');
     foreach ([86400, 604800, 31536000] as $ttl) {
         $minimum = time() + $ttl;
         HttpClient::$replies[] = [200, ['access_token' => token('222', $ttl), 'expires_in' => $ttl]];

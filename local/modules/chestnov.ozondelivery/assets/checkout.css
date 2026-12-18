@@ -9,7 +9,7 @@
     overflow-wrap: anywhere;
 }
 .chestnov-ozon *, .coz-dialog, .coz-dialog * { box-sizing: border-box; }
-.chestnov-ozon[hidden], .coz-dialog [hidden], .coz-dialog:not([open]) { display: none !important; }
+.chestnov-ozon[hidden], .chestnov-ozon [hidden], .coz-dialog [hidden], .coz-dialog:not([open]) { display: none !important; }
 .chestnov-ozon {
     display: grid;
     gap: 10px;
@@ -42,7 +42,7 @@
     font: inherit;
     font-size: 16px;
 }
-.chestnov-ozon .coz-button, .coz-dialog .coz-button, .coz-dialog .coz-link {
+.chestnov-ozon .coz-button, .chestnov-ozon .coz-link, .coz-dialog .coz-button, .coz-dialog .coz-link {
     border: 0;
     border-radius: 8px;
     cursor: pointer;
@@ -54,9 +54,10 @@
     min-height: 42px;
     text-align: center;
 }
-.coz-dialog .coz-link { background: transparent; padding: 8px; color: var(--coz-accent); }
-.coz-dialog .coz-link:hover { background: #edf4ff; }
+.chestnov-ozon .coz-link, .coz-dialog .coz-link { background: transparent; padding: 8px; color: var(--coz-accent); }
+.chestnov-ozon .coz-link:hover, .coz-dialog .coz-link:hover { background: #edf4ff; }
 .chestnov-ozon .coz-button:hover, .coz-dialog .coz-button:hover { background: #063ca2; }
+.chestnov-ozon .coz-button:disabled { opacity: .6; cursor: wait; }
 .chestnov-ozon :focus-visible, .coz-dialog :focus-visible {
     outline: 2px solid #0968fa;
     outline-offset: 2px;
@@ -106,7 +107,14 @@
 .coz-error { color: #ad1f37; }
 .coz-list { overflow: auto; overscroll-behavior: contain; flex: 1; min-height: 64px; }
 .coz-item { border-top: 1px solid var(--coz-line); padding: 12px 2px; }
-.coz-hours { display: block; margin-top: 4px; }
+.coz-card { display: grid; gap: 5px; color: #17243b; }
+.coz-name, .coz-cost { font-size: 15px; }
+.coz-description { white-space: pre-line; color: var(--coz-muted); font-size: 14px; }
+.coz-hours { font-variant-numeric: tabular-nums; }
+.coz-hours summary { cursor: pointer; color: var(--coz-accent); padding-block: 5px; }
+.coz-hours > div { padding-block: 2px; }
+.coz-eta { margin-top: 4px; }
+.coz-cost { color: var(--coz-accent); }
 .coz-item .coz-button { margin-top: 8px; }
 .coz-panel[aria-busy] .coz-list, .coz-panel[aria-busy] .coz-actions { opacity: .6; pointer-events: none; }
 @media (max-width: 700px) {

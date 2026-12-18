@@ -6,6 +6,18 @@ namespace Chestnov\OzonDelivery;
 /** One Bitrix shipment corresponds to one physical parcel. */
 final class Business
 {
+    /** Delivery only. Insurance is charged to the merchant separately. */
+    public static function tariff(array $quote): int
+    {
+        $cost = $quote['cost'] ?? null;
+        $amount = $cost['amount'] ?? null;
+        if (!is_array($cost) || ($cost['currency_code'] ?? '') !== 'RUB'
+            || !is_string($amount) || !preg_match('/^(\d{1,9})(?:\.(\d{1,2})0*)?$/D', $amount, $parts)) {
+            throw new \DomainException('Ozon не вернул стоимость доставки в рублях. Выберите другой ПВЗ.');
+        }
+        return (int)$parts[1] * 100 + (int)str_pad($parts[2] ?? '', 2, '0');
+    }
+
     public static function quoteRequest(array $items, int $point, string $phone, int $methodId): array
     {
         if (!$items || $point < 1 || $methodId < 1) {

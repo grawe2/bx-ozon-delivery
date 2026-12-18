@@ -10,6 +10,7 @@ use Chestnov\OzonDelivery\Checkout;
 use Chestnov\OzonDelivery\Handler;
 use Chestnov\OzonDelivery\Orders;
 use Chestnov\OzonDelivery\Shipments;
+use Chestnov\OzonDelivery\StatusSync;
 
 defined('B_PROLOG_INCLUDED') && B_PROLOG_INCLUDED === true || die();
 Loc::loadMessages(__FILE__);
@@ -21,6 +22,7 @@ class chestnov_ozondelivery extends CModule
     public $MODULE_VERSION_DATE;
     public $MODULE_NAME;
     public $MODULE_DESCRIPTION;
+    public $MODULE_GROUP_RIGHTS = 'Y';
     public $PARTNER_NAME = 'Chestnov';
     public $PARTNER_URI = 'https://github.com/grawe2';
     private const EVENTS = [
@@ -46,6 +48,14 @@ class chestnov_ozondelivery extends CModule
         $this->MODULE_DESCRIPTION = Loc::getMessage('CHESTNOV_OZON_DESCRIPTION') ?: 'Доставка до ПВЗ Ozon';
     }
 
+    public function GetModuleRightList()
+    {
+        return [
+            'reference_id'=>['D','R','W'],
+            'reference'=>['[D] Нет доступа', '[R] Просмотр и печать этикеток', '[W] Управление отправлениями'],
+        ];
+    }
+
     private function hooks($enable)
     {
         $manager = EventManager::getInstance();
@@ -59,6 +69,9 @@ class chestnov_ozondelivery extends CModule
         CAgent::RemoveModuleAgents($this->MODULE_ID);
         if ($enable && !CAgent::AddAgent('\\' . BusinessPoints::class . '::agent();', $this->MODULE_ID, 'N', 60)) {
             throw new RuntimeException('Не удалось зарегистрировать обновление ПВЗ.');
+        }
+        if ($enable && !CAgent::AddAgent('\\' . StatusSync::class . '::agent();', $this->MODULE_ID, 'N', 300)) {
+            throw new RuntimeException('Не удалось зарегистрировать проверку отправлений.');
         }
     }
 

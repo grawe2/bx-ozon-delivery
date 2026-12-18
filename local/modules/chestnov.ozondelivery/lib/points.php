@@ -94,6 +94,7 @@ final class Points
                 'lon' => self::coordinate($method['coordinates']['long'] ?? null, 180),
                 'address' => $address,
                 'name' => is_string($method['name'] ?? null) ? trim($method['name']) : '',
+                'description' => is_string($method['description'] ?? null) ? trim($method['description']) : '',
                 'hours' => self::hours((array)($method['working_hours'] ?? [])),
             ];
         }
@@ -166,7 +167,9 @@ final class Points
                     $times[] = $from . '–' . $to;
                 }
             }
-            if ($times) {
+            if (($day['periods'] ?? null) === []) {
+                $schedule[$iso] = $date->format('d.m') . ' выходной';
+            } elseif ($times) {
                 $schedule[$iso] = $date->format('d.m') . ' ' . implode(', ', $times);
             }
         }

@@ -34,6 +34,19 @@ namespace Bitrix\Main {
 }
 
 namespace Chestnov\OzonDelivery {
+    foreach (['access','audit','batch'] as $name) require_once __DIR__ . '/../lib/'.$name.'.php';
+
+    final class Manage
+    {
+        public static function candidates(int $id): array { return []; }
+        public static function services(): array { return [123=>'Тестовая доставка']; }
+        public static function canRecover(array $row): bool { return false; }
+        public static function search(int $orderId, int $sid, int $service, string $city, string $id): array
+        {
+            return [['id'=>'42','address'=>'Address-42 <sample>', 'name'=>'Point-42']];
+        }
+    }
+
     final class Shipments
     {
         public static array $rows = [];
@@ -52,6 +65,8 @@ namespace Chestnov\OzonDelivery {
     {
         public const STATES = ['READY' => 'Ready', 'CREATED' => 'Created', 'CANCELLING' => 'Pending'];
         public static array $calls = [];
+        public static function canCancel(array $row): bool { return $row['STATE'] === 'CREATED'; }
+        public static function canRefresh(array $row): bool { return $row['STATE'] === 'CANCELLING'; }
         public static function preview(array $row): array
         {
             self::$calls[] = ['preview', $row['SHIPMENT_ID']];
@@ -257,5 +272,12 @@ namespace {
     verify(!$calls && $status === 400 && !str_contains($html, 'Address-'), 'Popup without AJAX');
     [$html, $status, $calls] = render(['popup' => 'Y']);
     verify(!$calls && $status === 400 && !str_contains($html, 'Address-'), 'Popup without an order returned the full list');
+    $new = ['popup'=>'Y', 'new_order'=>'Y', 'shipment_id'=>'0'];
+    $select = ['operation'=>'pick_search', 'service_id'=>'123', 'shipment_id'=>'0', 'revision'=>'0',
+        'point_id'=>'42', 'sessid'=>'fixture-session'];
+    [$html, $status] = render($new, $select);
+    verify($status === 200 && str_contains($html,'data-ozon-choice="123:42"') && !str_contains($html, '<sample>'), 'New order picker');
+    [$html, $status] = render($new, $select, admin:false);
+    verify($status === 403 && !str_contains($html,'Address-'), 'No pickup search without permissions');
     echo "OK admin popup: order scope, navigation, preview, create, cancellation, permissions, CSRF, revision, confirmation\n";
 }

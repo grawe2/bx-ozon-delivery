@@ -4,16 +4,15 @@ declare(strict_types=1);
 use Bitrix\Main\Context;
 use Bitrix\Main\Loader;
 use Chestnov\OzonDelivery\Api;
+use Chestnov\OzonDelivery\Access;
+use Chestnov\OzonDelivery\Audit;
+use Chestnov\OzonDelivery\Batch;
+use Chestnov\OzonDelivery\Manage;
 use Chestnov\OzonDelivery\Orders;
 use Chestnov\OzonDelivery\Shipments;
 
 require_once $_SERVER['DOCUMENT_ROOT'] . '/bitrix/modules/main/include/prolog_admin_before.php';
 global $USER, $APPLICATION;
-if (!$USER->IsAdmin()) {
-    http_response_code(403);
-    $APPLICATION->AuthForm('Доступ разрешён только администраторам.');
-    exit;
-}
 if (!Loader::includeModule('sale') || !Loader::includeModule('chestnov.ozondelivery')) {
     ShowError('Для работы требуются модули «Интернет-магазин» и «Ozon Доставка».');
     require $_SERVER['DOCUMENT_ROOT'] . '/bitrix/modules/main/include/epilog_admin.php';
@@ -28,16 +27,23 @@ $orderId = max(0, (int)$request->getQuery('order_id'));
 $shipmentId = max(0, (int)$request->getQuery('shipment_id'));
 $page = max(1, (int)$request->getQuery('page'));
 $popup = $request->getQuery('popup') === 'Y';
+$newOrder = $request->getQuery('new_order') === 'Y';
+if (!Access::canUse() || ($orderId && !Access::canView($orderId))
+    || ($newOrder && (!Access::canWrite() || $orderId || $shipmentId))) {
+    http_response_code(403);
+    $APPLICATION->AuthForm('Нет доступа к отправлениям этого заказа.');
+    exit;
+}
 if ($popup) {
     $APPLICATION->RestartBuffer();
     header('Content-Type: text/html; charset=UTF-8');
     header('X-Content-Type-Options: nosniff');
-    if (!$orderId || !$request->isAjaxRequest()) {
+    if ((!$orderId && !$newOrder) || !$request->isAjaxRequest()) {
         http_response_code(400);
         exit;
     }
 }
-$scope = $popup ? ['popup' => 'Y', 'order_id' => $orderId] : [];
+$scope = ($popup ? ['popup' => 'Y'] : []) + ($newOrder ? ['new_order'=>'Y'] : ($popup ? ['order_id'=>$orderId] : []));
 $url = static fn(array $params = []): string => '/bitrix/admin/chestnov_ozon_orders.php?'
     . http_build_query(['lang' => LANGUAGE_ID] + $scope + $params);
 $updated = false;
@@ -48,27 +54,68 @@ $error = '';
 $preview = null;
 $reasons = null;
 $showApproval = false;
+$batch = $choice = $found = null;
+$editable = false;
+$candidates = $services = [];
+$draft = false;
+$scalar = static fn(string $name): string => is_string($v = $request->getPost($name)) ? trim($v) : '';
+$delivery = (int)$scalar('service_id');
+$action = $scalar('operation');
+$city = $scalar('city');
+$pointId = $scalar('point_id');
 try {
+    if ($newOrder) {
+        $services = Manage::services();
+    }
     if ($shipmentId > 0) {
-        $row = Shipments::find($shipmentId);
-        if (!$row || ($orderId && $orderId !== (int)$row['ORDER_ID'])) {
-            $row = null;
+        $binding = Shipments::find($shipmentId);
+        if (!$binding && $orderId && in_array($shipmentId, Manage::candidates($orderId), true)) {
+            $draft = true;
+            $binding = ['ORDER_ID'=>$orderId, 'SHIPMENT_ID'=>$shipmentId, 'STATE'=>'READY',
+                'REVISION'=>0, 'POINT_ID'=>'', 'OZON_NUMBER'=>'', 'POSTINGS'=>'', 'MODE'=>''];
+        }
+        if (!$binding || ($orderId && $orderId !== (int)$binding['ORDER_ID']) || !Access::canView((int)$binding['ORDER_ID'])) {
             throw new RuntimeException('Привязка отгрузки Ozon не найдена.');
         }
+        $row = $binding;
         $orderId = (int)$row['ORDER_ID'];
+        $editable = Access::canEdit($orderId);
     }
-    if ($request->isPost()) {
-        if (!$row || !check_bitrix_sessid() || (int)$request->getPost('shipment_id') !== $shipmentId) {
+    if (!$popup && !$shipmentId && !$newOrder && $request->isPost() && $request->getPost('batch_action') !== null) {
+        $batch = Batch::handle($request);
+    } elseif ($request->isPost()) {
+        if (!$newOrder && !$editable && $action !== 'label') {
+            throw new RuntimeException('Для этой операции нужны права управления отправлениями и изменения заказа.');
+        }
+        if ((!$row && !$newOrder) || !check_bitrix_sessid() || $scalar('shipment_id') !== (string)$shipmentId) {
             throw new RuntimeException('Запрос отклонён. Обновите страницу и повторите действие.');
         }
-        if ((int)$request->getPost('revision') !== (int)$row['REVISION']) {
+        if ($scalar('revision') !== (string)($row['REVISION'] ?? 0)) {
             throw new RuntimeException('Данные уже изменились. Проверьте текущее состояние отгрузки.');
         }
-        $action = $request->getPost('operation');
-        if (in_array($action, ['create', 'approve', 'cancel'], true) && $request->getPost('confirm') !== 'Y') {
+        $pick = in_array($action, ['pick_search','pick_check','pick_save'], true);
+        if (($newOrder && $action !== 'pick_search') || (!$newOrder && ($pick ? $row['STATE'] !== 'READY' : empty($row['POINT_ID'])))) {
+            throw new RuntimeException('Операция недоступна для этой отгрузки.');
+        }
+        if (in_array($action, ['create', 'approve', 'cancel','pick_save','recover'], true) && $request->getPost('confirm') !== 'Y') {
             throw new RuntimeException('Подтвердите действие с указанным заказом.');
         }
         switch ($action) {
+            case 'pick_search':
+                $found = Manage::search($orderId, $shipmentId, $delivery, $city, $pointId);
+                break;
+            case 'pick_check':
+                $choice = Manage::choose($orderId, $shipmentId, (int)$row['REVISION'], $pointId, null);
+                break;
+            case 'pick_save':
+                Manage::choose($orderId, $shipmentId, (int)$row['REVISION'], $pointId, $scalar('digest'));
+                $message = 'Пункт выдачи сохранён. Стоимость в заказе не изменилась.';
+                $draft = false;
+                break;
+            case 'recover':
+                Manage::recover($row, $scalar('ozon_number'), $scalar('posting'));
+                $message = 'Связь с Ozon восстановлена без повторного создания заказа.';
+                break;
             case 'preview':
                 $preview = Orders::preview($row);
                 break;
@@ -95,7 +142,7 @@ try {
                 $message = 'Запрос отправлен. Проверьте статус отмены до возврата средств.';
                 break;
             case 'refresh':
-                $message = 'Статус Ozon — ' . Orders::refresh($row);
+                $message = 'Статус Ozon — ' . Orders::statusTitle(Orders::refresh($row));
                 break;
             case 'label':
                 if ($row['STATE'] !== 'APPROVED' || strtolower((string)($row['REMOTE_STATUS'] ?? '')) !== 'ready_for_shipping') {
@@ -115,32 +162,45 @@ try {
             default:
                 throw new RuntimeException('Неизвестное действие.');
         }
-        $updated = in_array($action, ['create', 'cancel', 'sync', 'approve', 'refresh'], true);
+        $updated = in_array($action, ['create', 'cancel', 'sync', 'approve', 'refresh','pick_save','recover'], true);
+        if ($updated && !in_array($action, ['pick_save', 'recover'], true)) {
+            Audit::write('ADMIN_' . strtoupper($action), (int)$row['ACCOUNT_ID'], $orderId);
+        }
     }
-    if (!$shipmentId) {
+    if (!$shipmentId && !$newOrder) {
         $list = Shipments::page($orderId, $page);
+        if ($orderId) {
+            $candidates = Manage::candidates($orderId);
+        }
     }
 } catch (Throwable $e) {
+    if ($request->isPost()) {
+        Audit::write('ADMIN_OPERATION', (int)($row['ACCOUNT_ID'] ?? 0), $orderId, 'FAILED');
+    }
     $error = in_array(get_class($e), [RuntimeException::class, DomainException::class], true)
         ? $e->getMessage() : 'Не удалось обработать запрос. Сверьте статус в Ozon и проверьте настройки модуля.';
 }
-if ($row && $request->isPost()) {
+if ($row && !$draft && $request->isPost()) {
     try {
-        $row = Shipments::find($shipmentId);
+        $fresh = Shipments::find($shipmentId);
+        if (!$fresh || (int)$fresh['ORDER_ID'] !== $orderId) {
+            throw new RuntimeException();
+        }
+        $row = $fresh;
     } catch (Throwable) {
         $row = null;
         $error = 'Не удалось обновить состояние. Проверьте кабинет Ozon перед повтором.';
     }
 }
 if (!$popup) {
-    $APPLICATION->SetTitle($row ? 'Ozon Доставка · отгрузка №' . $shipmentId : 'Ozon Доставка · заказы');
+    $APPLICATION->SetTitle($newOrder ? 'Выбор ПВЗ Ozon' : ($row ? 'Ozon Доставка · отгрузка №' . $shipmentId : 'Ozon Доставка · заказы'));
     require $_SERVER['DOCUMENT_ROOT'] . '/bitrix/modules/main/include/prolog_admin_after.php';
     echo '<link rel="stylesheet" href="/local/modules/chestnov.ozondelivery/assets/admin-orders.css">';
 }
-$state = static fn(array $data): string => Orders::STATES[$data['STATE']] ?? 'Требуется проверка';
+$state = static fn(array $data): string => empty($data['POINT_ID']) ? 'Выберите ПВЗ' : (Orders::STATES[$data['STATE']] ?? 'Требуется проверка');
 ?>
 <div class="ch-oz-orders" data-order-id="<?= $orderId ?>" data-shipment-id="<?= $shipmentId ?>" data-updated="<?= $updated ? 'Y' : 'N' ?>">
-<?php if (!$popup): ?>
+<?php if (!$popup && !$newOrder): ?>
     <a href="<?= $esc($url()) ?>">Все отгрузки Ozon</a>
     <?php if ($orderId): ?>
         · <a href="/bitrix/admin/sale_order_view.php?ID=<?= $orderId ?>&amp;lang=<?= $esc(LANGUAGE_ID) ?>">Заказ №<?= $orderId ?> в Битриксе</a>
@@ -151,34 +211,39 @@ $state = static fn(array $data): string => Orders::STATES[$data['STATE']] ?? 'Т
 <?php if ($error): ?><p role="alert" class="ch-oz-warning"><?= $esc($error) ?></p><?php endif; ?>
 <?php if ($message): ?><p role="status" class="ch-oz-success"><?= $esc($message) ?></p><?php endif; ?>
 <?php if ($list): ?>
-    <p>Найдено отгрузок — <?= (int)$list['total'] ?></p>
+    <?php if ($list['total'] !== null): ?><p>Найдено отгрузок — <?= (int)$list['total'] ?></p><?php endif; ?>
+    <?php foreach ($candidates as $candidate): ?>
+        <p><a href="<?= $esc($url(['order_id'=>$orderId, 'shipment_id'=>$candidate])) ?>">Отгрузка №<?= $candidate ?> · выбрать ПВЗ Ozon</a></p>
+    <?php endforeach; ?>
     <?php if (!$popup): ?>
     <form method="get" action="/bitrix/admin/chestnov_ozon_orders.php">
         <input type="hidden" name="lang" value="<?= $esc(LANGUAGE_ID) ?>">
         <label>ID заказа Битрикса <input type="number" min="1" name="order_id" value="<?= $orderId ?: '' ?>"></label>
         <button type="submit" class="adm-btn">Найти</button>
     </form>
+    <?php if ($list['rows']) require __DIR__ . '/batch.php'; ?>
     <?php endif; ?>
     <div class="ch-oz-table"><table><thead><tr><th>Заказ</th><th>Отгрузка</th><th>Пункт выдачи</th><th>Номер Ozon</th><th>Состояние</th></tr></thead>
     <tbody>
     <?php foreach ($list['rows'] as $entry): ?>
-        <tr><td>№<?= (int)$entry['ORDER_ID'] ?></td>
+        <tr><td><?php if (!$popup): ?><input type="checkbox" form="ch-oz-batch" name="batch_selection[<?= (int)$entry['SHIPMENT_ID'] ?>]" value="<?= (int)$entry['REVISION'] ?>" aria-label="Выбрать отгрузку №<?= (int)$entry['SHIPMENT_ID'] ?>"><?php endif; ?> №<?= (int)$entry['ORDER_ID'] ?></td>
             <td><a href="<?= $esc($url(['shipment_id' => (int)$entry['SHIPMENT_ID']])) ?>">№<?= (int)$entry['SHIPMENT_ID'] ?> · Открыть</a></td>
             <td><?= $esc($entry['ADDRESS'] ?: $entry['POINT_ID']) ?></td>
-            <td><?= $esc($entry['OZON_NUMBER'] ?: '—') ?></td><td><?= $esc($state($entry)) ?></td></tr>
+            <td><?= $esc($entry['OZON_NUMBER'] ?: '—') ?></td><td><?= $esc($state($entry)) ?>
+                <?php if (!empty($entry['REMOTE_STATUS'])): ?><br><?= $esc(Orders::statusTitle($entry['REMOTE_STATUS'])) ?><?php endif; ?></td></tr>
     <?php endforeach; ?>
     </tbody></table></div>
     <?php if ($list['page'] > 1): ?><a href="<?= $esc($url(['order_id' => $orderId, 'page' => $list['page'] - 1])) ?>">← Назад</a><?php endif; ?>
-    Страница <?= $list['page'] ?> из <?= $list['pages'] ?>
+    Страница <?= $list['page'] ?><?= $list['total'] === null ? '' : ' из ' . $list['pages'] ?>
     <?php if ($list['page'] < $list['pages']): ?><a href="<?= $esc($url(['order_id' => $orderId, 'page' => $list['page'] + 1])) ?>">Вперёд →</a><?php endif; ?>
-<?php elseif ($row):
-    $business = $row['MODE'] === 'business';
-    $postings = json_decode((string)$row['POSTINGS'], true) ?: [];
+<?php elseif ($row || $newOrder):
+    $business = ($row['MODE'] ?? '') === 'business';
+    $postings = json_decode((string)($row['POSTINGS'] ?? ''), true) ?: [];
     $begin = static function (string $operation) use ($row, $shipmentId, $esc, $url) {
-        echo '<form method="post" data-operation="' . $esc($operation) . '" action="' . $esc($url(['shipment_id' => $shipmentId])) . '">',
+        echo '<form method="post" data-operation="' . $esc($operation) . '" action="' . $esc($url(['shipment_id' => $shipmentId, 'order_id'=>(int)($row['ORDER_ID'] ?? 0)])) . '">',
             bitrix_sessid_post(),
             '<input type="hidden" name="shipment_id" value="', $shipmentId, '">',
-            '<input type="hidden" name="revision" value="', (int)$row['REVISION'], '">',
+            '<input type="hidden" name="revision" value="', (int)($row['REVISION'] ?? 0), '">',
             '<input type="hidden" name="operation" value="', $esc($operation), '">';
     };
     $finish = static function (string $caption, string $confirm = '') use ($esc) {
@@ -192,20 +257,33 @@ $state = static fn(array $data): string => Orders::STATES[$data['STATE']] ?? 'Т
         $finish($caption);
     };
 ?>
+    <?php if (!$newOrder): ?>
     <div class="ch-oz-card">
         <div class="ch-oz-card-title"><strong>Отгрузка №<?= $shipmentId ?></strong>
             <span class="ch-oz-state"><?= $esc($state($row)) ?></span>
         </div>
+        <?php if (!empty($row['POINT_ID'])): ?>
         <p>Кабинет №<?= (int)$row['ACCOUNT_ID'] ?> · ПВЗ <?= $esc($row['POINT_ID']) ?> · <?= $esc($row['NAME']) ?></p>
         <p><?= $esc($row['ADDRESS']) ?> <?= $esc($row['ETA']) ?></p>
+        <?php else: ?><p>До отправки заказа выберите и проверьте пункт выдачи.</p><?php endif; ?>
         <?php if ($row['OZON_NUMBER']): ?>
             <p>Заказ Ozon <strong>№<?= $esc($row['OZON_NUMBER']) ?></strong></p>
             <?php if ($postings): ?><p>Отправления из ответа Ozon · <?= $esc(implode(', ', $postings)) ?></p><?php endif; ?>
-            <?php if (!empty($row['REMOTE_STATUS'])): ?><p>Последний статус Ozon · <?= $esc($row['REMOTE_STATUS']) ?></p><?php endif; ?>
+            <?php if (!empty($row['REMOTE_STATUS'])): ?><p>Последний статус Ozon · <?= $esc(Orders::statusTitle($row['REMOTE_STATUS'])) ?></p><?php endif; ?>
             <?php if (!empty($row['DELIVERY_AT'])): ?><p>Дата доставки по данным Ozon · <?= $esc($row['DELIVERY_AT']) ?></p><?php endif; ?>
         <?php endif; ?>
     </div>
-    <?php if ($preview):
+    <?php endif; ?>
+    <?php if ($newOrder || ($editable && !$preview && $row['STATE'] === 'READY')): ?>
+        <?php require __DIR__ . '/picker.php'; ?>
+    <?php endif; ?>
+    <?php if ($newOrder || empty($row['POINT_ID'])): ?>
+    <?php elseif (!$editable): ?>
+        <p>Доступен просмотр отправления.</p>
+        <?php if ($business && $row['STATE'] === 'APPROVED' && strtolower((string)($row['REMOTE_STATUS'] ?? '')) === 'ready_for_shipping') {
+            $actionButton('label', 'Скачать этикетку PDF');
+        } ?>
+    <?php elseif ($preview):
         $buyer = $preview['recipient']; ?>
         <h3>Проверьте получателя и состав отгрузки</h3>
         <p><?= $esc($buyer['last_name'] . ' ' . $buyer['first_name']) ?> · <?= $esc($buyer['phone']) ?> <?= $esc($buyer['email'] ?? '') ?></p>
@@ -249,24 +327,39 @@ $state = static fn(array $data): string => Orders::STATES[$data['STATE']] ?? 'Т
         $begin('approve');
         $finish('Подтвердить сборку', 'Отправление ' . Orders::posting($row) . ' собрано и готово к передаче.');
     elseif ($row['STATE'] === 'READY'):
-        $actionButton('preview', 'Проверить и подготовить заказ');
+        if (!$choice && $found === null):
+            $actionButton('preview', 'Проверить и подготовить заказ');
+        endif;
+    elseif (Manage::canRecover($row)):
+        $begin('recover'); ?>
+        <h3>Восстановление связи с Ozon</h3>
+        <p>Сверьте заказ в кабинете Ozon. Повторной отправки не будет.</p>
+        <label>Номер заказа Ozon <input name="ozon_number" required maxlength="100" autocomplete="off"></label>
+        <?php if ($business): ?>
+            <label>Номер отправления <input name="posting" required maxlength="100" autocomplete="off"></label>
+        <?php else: ?>
+            <p class="ch-oz-warning">Seller не подтверждает принадлежность номера автоматически. Сверьте номер, получателя, товары и ПВЗ вручную.</p>
+        <?php endif;
+        $finish('Привязать заказ', 'Сверил данные заказа Ozon с отгрузкой №' . $shipmentId . ' и подтверждаю привязку.');
     else:
         if (in_array($row['STATE'], ['CREATED', 'APPROVED'], true)) {
             $actionButton('sync', 'Записать номер в отгрузку');
-            if ($business && $row['STATE'] === 'CREATED') {
+            if ($business && $row['STATE'] === 'CREATED' && Orders::canCancel($row)) {
                 $actionButton('confirm_approve', 'Сборка');
             }
             if ($business && $row['STATE'] === 'APPROVED' && strtolower((string)($row['REMOTE_STATUS'] ?? '')) === 'ready_for_shipping') {
                 $actionButton('label', 'Скачать этикетку PDF');
             }
-            $actionButton('reasons', 'Перейти к отмене');
+            if (Orders::canCancel($row)) {
+                $actionButton('reasons', 'Перейти к отмене');
+            }
         }
-        if (($business && !empty($row['OZON_NUMBER'])) || $row['STATE'] === 'CANCELLING') {
+        if (Orders::canRefresh($row)) {
             $actionButton('refresh', $business ? 'Проверить отправление' : 'Проверить статус отмены');
         }
     endif; ?>
     <?php if ($preview || is_array($reasons) || $showApproval): ?>
-        <a class="ch-oz-back" href="<?= $esc($url(['shipment_id' => $shipmentId])) ?>">Вернуться без изменений</a>
+        <a class="ch-oz-back" href="<?= $esc($url(['shipment_id' => $shipmentId, 'order_id'=>$orderId])) ?>">Вернуться без изменений</a>
     <?php endif; ?>
     <?php if (!empty($row['OZON_NUMBER'])): ?>
         <p class="ch-oz-footnote">Отмена в Ozon не изменяет заказ Битрикса. Возвращайте средства только после подтверждения отмены.</p>

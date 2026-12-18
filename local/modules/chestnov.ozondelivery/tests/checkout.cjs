@@ -16,7 +16,7 @@ async function run(browser) {
     const page = await browser.newPage({viewport: {width: 350, height: 695}, serviceWorkers: 'block'});
     page.setDefaultTimeout(4500);
     const calls = [], errors = [];
-    let saved = null, reject = false, expectedCenter = [55.75, 37.6];
+    let saved = null, reject = false, dynamic = false, expectedCenter = [55.75, 37.6];
     page.on('pageerror', err => errors.push(err.message));
     await page.route('**/*', async route => {
         const req = route.request();
@@ -33,9 +33,18 @@ async function run(browser) {
         assert.equal(body.sessid, 'test');
         assert(['MSK','EKB'].includes(body.location));
         let json = {ok: true};
-        const point = id => ({id, name: '<img src=x>', address: 'Город, дом ' + id, hours: '10–20', lat: 55.74, lon: 37.6});
+        const point = id => ({
+            id, name: '<img src=x>', address: 'Город, дом ' + id,
+            description: dynamic ? '' : 'Вход со двора <img src=x>',
+            hours: id === '1' ? '01.03 10:00–20:00 · 02.03 выходной' : '10:00–20:00',
+            lat: 55.74, lon: 37.6
+        });
         switch (body.action) {
             case 'restore': json.point = body.location === 'MSK' ? saved : null; break;
+            case 'clear':
+                assert.equal(body.point, saved.id);
+                saved = null;
+                break;
             case 'check': json.emailRequired = true; break;
             case 'city':
                 assert(body.query.length >= 2 && body.query.length <= 80);
@@ -60,6 +69,7 @@ async function run(browser) {
                 if (reject) json = {ok: false, error: 'Доставка недоступна'};
                 else {
                     saved = {...point(body.point), phone: body.phone, eta: 'Через два дня'};
+                    if (dynamic) saved.costText = '325,00 ₽';
                     json.point = saved;
                 }
                 break;
@@ -81,23 +91,74 @@ async function run(browser) {
                 node.dataset.lon = '';
             }));
         }
-        await page.evaluate(() => { window.BX = {bitrix_sessid: () => 'test', addCustomEvent() {}}; });
+        await page.evaluate(() => {
+            window.recalculations = [];
+            window.BX = {
+                bitrix_sessid: () => 'test', addCustomEvent() {},
+                Sale: {OrderAjaxComponent: {sendRequest() {
+                    const data = new FormData(document.forms.ORDER_FORM);
+                    window.recalculations.push([data.get('CHESTNOV_OZON_POINT'), data.get('ORDER_PROP_2')]);
+                }}}
+            };
+        });
         await page.addStyleTag({path: path.join(__dirname, '../assets/checkout.css')});
         await page.addScriptTag({path: path.join(__dirname, '../assets/checkout.js')});
     }
 
     await init();
-    const phone = page.locator('section input[type=tel]'), open = page.locator('section button');
+    const phone = page.locator('section input[type=tel]'), open = page.locator('section .coz-button');
+    const clear = page.locator('section .coz-link');
+    const address = page.locator('[name=ORDER_PROP_2]');
     const hidden = page.locator('[name=CHESTNOV_OZON_POINT]');
+    const formatted = '+7 (999) 555-23-23';
+    await phone.pressSequentially('89995552323');
+    assert.equal(await phone.inputValue(), formatted);
+    assert.equal(await page.locator('aside input[type=tel]').inputValue(), formatted);
+    await phone.press('Backspace');
+    await open.click();
+    assert(!calls.some(x => x.action === 'check'), 'Неполный номер не отправляется даже с 10 цифрами вместе с +7');
+    await phone.press('3');
+    assert.equal(await phone.inputValue(), formatted);
+    await phone.evaluate(input => input.setSelectionRange(13, 13));
+    await phone.press('Backspace');
+    assert.equal(await phone.inputValue(), '+7 (999) 552-32-3');
+    await phone.press('5');
+    assert.equal(await phone.inputValue(), formatted);
+    await phone.evaluate(input => input.setSelectionRange(7, 7));
+    await phone.press('Delete');
+    assert.equal(await phone.inputValue(), '+7 (999) 552-32-3');
+    await phone.press('5');
+    assert.equal(await phone.inputValue(), formatted);
+    await phone.selectText();
+    await page.keyboard.insertText('9995552323');
+    assert.equal(await phone.inputValue(), formatted);
+    await phone.selectText();
+    await page.keyboard.insertText('+7\u00a0(999) 555‑23‑23');
+    assert.equal(await phone.inputValue(), formatted);
+    await phone.fill('+7');
+    await page.keyboard.insertText('8 (999) 555-23-23');
+    assert.equal(await phone.inputValue(), formatted);
+    await phone.fill('+7');
+    await phone.press('Backspace');
+    assert.equal(await phone.inputValue(), '');
+    await phone.fill('799955523234');
+    await open.click();
+    assert(!calls.some(x => x.action === 'check'), 'Лишние цифры не отбрасываются');
     await phone.fill('000');
     await open.click();
     assert(!calls.some(x => x.action === 'check'));
     await phone.fill('8 (999) 555-23-23');
+    assert.equal(await phone.inputValue(), formatted);
     await open.click();
     await page.locator('.coz-item').first().waitFor();
     assert.equal(calls.find(x => x.action === 'check').phone, '79995552323');
     assert.equal(await page.locator('.coz-dialog img').count(), 0);
     assert.equal(await page.locator('.coz-item').count(), 20);
+    const first = page.locator('.coz-item').first();
+    assert.equal(await first.locator('.coz-description').textContent(), 'Вход со двора <img src=x>');
+    await first.getByText('Часы работы', {exact: true}).click();
+    assert(await first.getByText('02.03 выходной').isVisible());
+    assert(await first.getByText('01.03 10:00–20:00').isVisible());
     assert(await page.locator('.coz-dialog .coz-hint').isVisible());
     assert.equal(await page.locator('.coz-map').isVisible(), false);
     await page.getByText('Показать ещё', {exact: true}).click();
@@ -112,8 +173,13 @@ async function run(browser) {
     await page.locator('.coz-item button').click();
     await page.locator('dialog').waitFor({state: 'detached'});
     assert.equal(await hidden.inputValue(), '21');
-    assert.equal(await page.locator('[name=ORDER_PROP_2]').inputValue(), 'Город, дом 21');
-    assert.equal(await page.locator('[name=ORDER_PROP_1]').inputValue(), '8 (999) 555-23-23');
+    assert.equal(await address.inputValue(), 'Город, дом 21');
+    assert(!await address.isEditable());
+    assert.equal(await page.locator('[name=ORDER_PROP_1]').inputValue(), formatted);
+    assert.equal(await page.locator('section .coz-description').textContent(), 'Вход со двора <img src=x>');
+    assert.equal(await page.locator('section .coz-cost').count(), 0);
+    assert.equal(await page.locator('section img').count(), 0);
+    assert.deepEqual(await page.evaluate(() => window.recalculations), []);
     assert((await page.locator('aside .coz-status').textContent()).includes('Через два дня'));
     assert(await page.locator('section .coz-hint').isVisible());
     await page.locator('[name=ORDER_PROP_4]').fill('user@example.test');
@@ -122,16 +188,31 @@ async function run(browser) {
     await page.locator('section').evaluate((node, source) => { node.innerHTML = source; }, marker);
     await page.locator('section .coz-status').filter({hasText: 'дом 21'}).waitFor();
     assert.equal(await hidden.count(), 1);
+    await address.evaluate(field => {
+        const next = document.createElement('input');
+        next.name = field.name;
+        field.replaceWith(next);
+    });
+    await page.locator('input[name=ORDER_PROP_2][readonly]').waitFor();
+    assert.equal(await address.inputValue(), 'Город, дом 21');
     await page.locator('[name=DELIVERY_ID][value="456"]').check();
     assert.equal(await hidden.count(), 0);
-    assert.equal(await page.locator('[name=ORDER_PROP_2]').inputValue(), 'Дом');
+    assert.equal(await address.inputValue(), 'Дом');
+    assert(await address.isEditable());
     assert.equal(await open.isVisible(), false);
     await init();
     await page.locator('section .coz-status').filter({hasText: 'дом 21'}).waitFor();
     assert.equal(await hidden.inputValue(), '21');
+    assert(!await address.isEditable());
+    const restoredPoint = saved;
     await page.locator('[name=ORDER_PROP_1]').fill('+79995552324');
     assert.equal(await hidden.inputValue(), '');
-    assert.equal(await phone.inputValue(), '+79995552324');
+    assert.equal(await phone.inputValue(), '+7 (999) 555-23-24');
+    assert.equal(await address.inputValue(), 'Дом');
+    assert(await address.isEditable());
+    await page.locator('section .coz-status').filter({hasText: 'не выбран'}).waitFor();
+    assert.equal(saved, null);
+    assert.equal(calls.filter(call => call.action === 'clear').length, 1);
     const msk = 'Россия, Москва', ekb = 'Россия, Свердловская область, Екатеринбург';
     const geocodes = {[msk]: [55.7631, 37.6246], [ekb]: [56.838, 60.605]};
     async function mockMap(mode = 'off') {
@@ -180,6 +261,7 @@ async function run(browser) {
     await page.keyboard.press('Escape');
     await page.locator('dialog').waitFor({state: 'detached'});
     assert(await page.evaluate(() => window.destroyed));
+    saved = restoredPoint;
     await init();
     await page.locator('section .coz-status').filter({hasText: 'дом 21'}).waitFor();
     await page.locator('.chestnov-ozon').evaluateAll(nodes => nodes.forEach(node => { node.dataset.location = 'EKB'; }));
@@ -303,8 +385,45 @@ async function run(browser) {
     assert.deepEqual(await page.evaluate(() => window.centers), []);
     assert.equal(await page.locator('dialog').count(), 0);
     assert.equal(mapRequests(), beforeFallback);
+
+    // Цена по расчёту Ozon меняется только после явных действий, даже при двух виджетах.
+    dynamic = true;
+    await init();
+    await phone.fill('89995552323');
+    await address.evaluate(input => { input.readOnly = true; });
+    await open.click();
+    await first.locator('button').click();
+    await page.locator('section .coz-cost').filter({hasText: '325,00 ₽'}).waitFor();
+    assert.equal(await page.locator('section .coz-description').count(), 0);
+    await page.locator('section').evaluate((node, source) => { node.innerHTML = source; }, marker);
+    await page.locator('section .coz-cost').waitFor();
+    assert.deepEqual(await page.evaluate(() => window.recalculations), [['1', 'Город, дом 1']]);
+    await clear.click();
+    await page.locator('section .coz-status').filter({hasText: 'не выбран'}).waitFor();
+    assert.equal(saved, null);
+    assert.equal(await hidden.inputValue(), '');
+    assert.equal(await address.inputValue(), 'Дом');
+    assert(!await address.isEditable(), 'Сохраняется исходная блокировка адреса');
+    assert.deepEqual(await page.evaluate(() => window.recalculations), [['1', 'Город, дом 1'], ['', 'Дом']]);
+    await address.evaluate(input => { input.readOnly = false; });
+    await open.click();
+    await first.locator('button').click();
+    await page.locator('section .coz-cost').waitFor();
+    await init();
+    await page.locator('section .coz-cost').waitFor();
+    assert.deepEqual(await page.evaluate(() => window.recalculations), []);
+    assert.equal(await phone.inputValue(), formatted);
+    await phone.press('End');
+    await phone.press('Backspace');
+    await phone.press('2');
+    await page.locator('section .coz-status').filter({hasText: 'не выбран'}).waitFor();
+    assert.equal(await phone.inputValue(), '+7 (999) 555-23-22');
+    assert.equal(await hidden.inputValue(), '');
+    assert(await address.isEditable());
+    assert.equal(saved, null);
+    assert.deepEqual(await page.evaluate(() => window.recalculations), [['', 'Дом']]);
     assert.deepEqual(errors, []);
-    console.log('OK: список, карта, проверка, выбор, телефон, адрес, AJAX, сессия, корзина, Яндекс, смена города и резервный поиск.');
+    console.log('OK: карточки ПВЗ, карта, проверка, выбор, маска телефона, адрес, тариф, сброс, AJAX, сессия, корзина, Яндекс, смена города и резервный поиск.');
 }
 
 (async () => {

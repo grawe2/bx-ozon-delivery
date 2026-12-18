@@ -113,7 +113,9 @@ namespace {
         foreach ($files as $file) {
             verify(file_exists($tmp . '/bitrix/' . $file), 'Missing public entry point');
         }
-        verify(CAgent::$list[$module->MODULE_ID] === ['\\Chestnov\\OzonDelivery\\BusinessPoints::agent();'], 'Agent');
+        verify(CAgent::$list[$module->MODULE_ID] === ['\\Chestnov\\OzonDelivery\\BusinessPoints::agent();',
+            '\\Chestnov\\OzonDelivery\\StatusSync::agent();'], 'Agents');
+        verify($module->MODULE_GROUP_RIGHTS === 'Y' && $module->GetModuleRightList()['reference_id'] === ['D','R','W'], 'Roles');
         Table::$count = 1;
         verify(!$module->DoUninstall() && ModuleManager::$modules && EventManager::$events, 'Service guard');
         Table::$count = 0;

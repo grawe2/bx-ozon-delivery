@@ -78,6 +78,20 @@
 .ch-oz-orders form[data-operation="reasons"] button.adm-btn {color: #a42e24}
 .ch-oz-orders form[data-operation="cancel"] button.adm-btn {background: #b33227; color: white; border-color: #b33227}
 .ch-oz-orders form[data-operation] button.adm-btn:hover {filter: brightness(.94)}
+.ch-oz-orders .ch-oz-picker {margin: 14px 0 20px; border-block: 1px solid var(--oz-line)}
+.ch-oz-picker summary {padding: 14px 0; cursor: pointer; color: #155ac4; font-weight: 600}
+.ch-oz-picker .ch-oz-card small {display: block; white-space: pre-line; margin: 8px 0 12px}
+.ch-oz-picker form[data-operation="pick_search"], .ch-oz-orders form[data-operation="recover"] {
+    display: flex; flex-wrap: wrap; align-items: flex-end; gap: 12px;
+}
+.ch-oz-picker form[data-operation="pick_search"] label, .ch-oz-orders form[data-operation="recover"] label {
+    display: grid; gap: 5px; max-width: 100%; margin: 0;
+}
+.ch-oz-picker input, .ch-oz-picker select {max-width: 100%; min-width: 0; box-sizing: border-box}
+.ch-oz-orders form[data-operation="recover"] :is(p,h3) {width: 100%; margin: 0}
+.ch-oz-orders form[data-operation="recover"] label:has(input[type="checkbox"]) {display: block}
+.ch-oz-picker a {display: inline-block; margin-bottom: 14px}
+.ch-oz-orders form[data-operation="pick_save"] button.adm-btn {background: #155ac4; border-color: #155ac4; color: white}
 @media(max-width: 600px) {
     .ch-oz-dialog .ch-oz-header, .ch-oz-dialog .ch-oz-footer, .ch-oz-dialog .ch-oz-content,
     .ch-oz-dialog .ch-oz-notice, .ch-oz-dialog .ch-oz-edit-note {padding: 12px 14px}

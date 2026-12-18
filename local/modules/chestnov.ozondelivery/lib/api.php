@@ -40,6 +40,22 @@ final class Api
 
     private static function call(int $accountId, string $path, array $data, ?string $uuid): array|string
     {
+        $error = null;
+        try {
+            return self::execute($accountId, $path, $data, $uuid);
+        } catch (\Throwable $e) {
+            $error = $e;
+            throw $e;
+        } finally {
+            $write = in_array($path, self::WRITE_PATHS, true);
+            if (in_array($path, self::PATHS['business'], true) || in_array($path, self::PATHS['seller'], true)) {
+                Audit::request($path, $accountId, $write, $error);
+            }
+        }
+    }
+
+    private static function execute(int $accountId, string $path, array $data, ?string $uuid): array|string
+    {
         $mode = Accounts::get($accountId)['MODE'];
         if (!in_array($path, self::PATHS[$mode] ?? [], true)) {
             throw new RuntimeException('Неизвестный метод доставки Ozon.');
@@ -66,6 +82,18 @@ final class Api
 
     /** @internal Only invoked by Accounts while holding its per-account lock. */
     public static function grant(string $clientId, string $secret, array $grant, string $sellerId): array
+    {
+        try {
+            $result = self::exchange($clientId, $secret, $grant, $sellerId);
+            Audit::request('/oauth/token', 0, true, null);
+            return $result;
+        } catch (\Throwable $e) {
+            Audit::request('/oauth/token', 0, true, $e);
+            throw $e;
+        }
+    }
+
+    private static function exchange(string $clientId, string $secret, array $grant, string $sellerId): array
     {
         $reply = self::request('https://xapi.ozon.ru/oauth/token', [
             'client_id' => $clientId,
@@ -140,7 +168,14 @@ final class Api
         }
         if ($body === false || $status < 200 || $status >= 300) {
             $reason = $status > 0 ? 'HTTP ' . $status : 'нет ответа сервера';
-            throw new RuntimeException('Ошибка запроса к Ozon (' . $reason . ').', $status);
+            $hint = match ($status) {
+                400, 422 => 'Проверьте параметры запроса, данные получателя и отгрузки.',
+                404 => 'Проверьте кабинет и номер объекта Ozon.',
+                409 => 'Сверьте состояние заказа в кабинете Ozon перед повтором.',
+                429 => 'Достигнут лимит запросов. Повторите проверку позднее.',
+                default => 'Проверьте доступность сервиса Ozon.',
+            };
+            throw new RuntimeException('Ошибка запроса к Ozon (' . $reason . '). ' . $hint, $status);
         }
         if ($pdf) {
             if (!str_starts_with($body, '%PDF-')) {

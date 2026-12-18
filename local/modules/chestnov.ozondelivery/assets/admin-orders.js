@@ -3,11 +3,13 @@
     'use strict';
     const route = '/bitrix/admin/chestnov_ozon_orders.php';
     const card = new URL(location.href);
-    const orderId = card.searchParams.get('ID');
     const edit = card.pathname.endsWith('/sale_order_edit.php');
+    const id = card.searchParams.get('ID');
+    const creating = card.pathname.endsWith('/sale_order_create.php') || (edit && (!id || id === '0'));
+    const orderId = creating ? '0' : id;
     const once = Symbol.for('chestnov.ozondelivery.admin-orders');
-    if (window[once] || !/^\/bitrix\/admin\/sale_order_(view|edit)\.php$/.test(card.pathname)
-        || !/^[1-9]\d*$/.test(orderId) || !window.HTMLDialogElement?.prototype.showModal || !window.fetch) return;
+    if (window[once] || !/^\/bitrix\/admin\/sale_order_(view|edit|create)\.php$/.test(card.pathname)
+        || (!creating && !/^[1-9]\d*$/.test(orderId)) || !window.HTMLDialogElement?.prototype.showModal || !window.fetch) return;
     window[once] = true;
 
     function el(tag, name, text) {
@@ -19,18 +21,68 @@
 
     function scopedUrl(href) {
         const url = new URL(href, location.href);
-        if (url.origin !== location.origin || url.pathname !== route
-            || url.searchParams.get('order_id') !== orderId) return null;
+        const query = url.searchParams;
+        if (url.origin !== location.origin || url.pathname !== route) return null;
+        if (creating) {
+            if (query.get('new_order') !== 'Y' || (query.get('order_id') || '0') !== '0'
+                || (query.get('shipment_id') || '0') !== '0') return null;
+        } else if (query.has('new_order') || query.get('order_id') !== orderId) return null;
         url.searchParams.delete('from_order');
         url.searchParams.set('popup', 'Y');
         return url;
+    }
+
+    function orderForm() {
+        // Панель Битрикса содержит и другие формы. Имя основной формы зависит от шаблона.
+        const forms = Array.from(document.forms).filter(form => {
+            if (form.closest('dialog') || form.method !== 'post') return false;
+            const action = new URL(form.action, location.href);
+            return action.origin === location.origin && /^\/bitrix\/admin\/sale_order_(create|edit)\.php$/.test(action.pathname);
+        });
+        const candidates = forms.filter(form => form.querySelector(
+            '[name^="SHIPMENT["][name$="[DELIVERY_ID]"], [name^="ORDER_PROP_"], input[name="FIND_BUYER"]'
+        ) || (form.elements.namedItem('USER_ID') && form.elements.namedItem('PERSON_TYPE_ID')));
+        if (candidates.length) return candidates.length === 1 ? candidates[0] : null;
+        const named = forms.filter(form => [form.id, form.name].some(value =>
+            /^(?:sale[_-]?)?order(?:[_-]?(?:create|edit))?[_-]?form$/i.test(value)));
+        return named.length === 1 ? named[0] : null;
+    }
+
+    function selectPoint(trigger, choice) {
+        const value = choice.dataset.ozonChoice;
+        const address = choice.dataset.address?.trim();
+        const form = orderForm();
+        if (!form || !address || !/^[1-9]\d*:[1-9]\d*$/.test(value)) return false;
+        const name = 'CHESTNOV_OZON_MANUAL';
+        let field = form.elements.namedItem(name);
+        if (field && !(field instanceof HTMLInputElement && field.type === 'hidden')) return false;
+        if (!field) {
+            field = el('input');
+            field.type = 'hidden';
+            field.name = name;
+            form.append(field);
+        }
+        field.value = value;
+        const note = document.getElementById('ch-oz-new-point') || el('span', 'ch-oz-updated');
+        note.id = 'ch-oz-new-point';
+        note.setAttribute('role', 'status');
+        const clear = el('button', 'adm-btn', 'Сбросить выбор ПВЗ');
+        clear.type = 'button';
+        clear.addEventListener('click', () => {
+            field.remove();
+            note.remove();
+            trigger.focus({preventScroll: true});
+        });
+        note.replaceChildren(el('strong', '', 'ПВЗ Ozon · ' + address), ' Проверим доставку при сохранении заказа. ', clear);
+        trigger.after(note);
+        return true;
     }
 
     function show(trigger, url) {
         if (document.querySelector('dialog.ch-oz-dialog')) return;
         const dialog = el('dialog', 'ch-oz-dialog');
         const header = el('header', 'ch-oz-header');
-        const title = el('h2', '', 'Ozon Доставка');
+        const title = el('h2', '', creating ? 'Выбрать ПВЗ Ozon' : 'Ozon Доставка');
         title.id = 'ch-oz-dialog-title';
         dialog.setAttribute('aria-labelledby', title.id);
         const close = el('button', 'ch-oz-close', '×');
@@ -38,7 +90,7 @@
         close.setAttribute('aria-label', 'Закрыть');
         close.autofocus = true;
         const heading = el('div');
-        heading.append(el('div', 'ch-oz-order-id', 'Заказ №' + orderId), title);
+        heading.append(el('div', 'ch-oz-order-id', creating ? 'Новый заказ' : 'Заказ №' + orderId), title);
         header.append(heading, close);
         const content = el('div', 'ch-oz-content');
         content.tabIndex = -1;
@@ -51,8 +103,9 @@
         const footer = el('footer', 'ch-oz-footer');
         footer.append(full);
         dialog.append(header);
-        if (edit) dialog.append(el('p', 'ch-oz-edit-note', 'В Ozon передаются сохранённые данные заказа. Если вы внесли правки, сначала сохраните их в Битриксе.'));
-        dialog.append(notice, content, footer);
+        if (edit && !creating) dialog.append(el('p', 'ch-oz-edit-note', 'В Ozon передаются сохранённые данные заказа. Если вы внесли правки, сначала сохраните их в Битриксе.'));
+        dialog.append(notice, content);
+        if (!creating) dialog.append(footer);
         document.body.append(dialog);
 
         let pending = null, writing = false, updated = false;
@@ -64,7 +117,7 @@
             pending?.abort();
             dialog.remove();
             if (trigger.isConnected) trigger.focus({preventScroll: true});
-            if (updated && trigger.isConnected) {
+            if (!creating && updated && trigger.isConnected) {
                 let info = document.getElementById('ch-oz-order-updated');
                 if (!info) {
                     info = el('span', 'ch-oz-updated');
@@ -73,7 +126,7 @@
                     trigger.after(info);
                 }
                 info.textContent = edit
-                    ? 'Данные Ozon обновлены. Проверьте отгрузку перед сохранением правок.'
+                    ? 'Данные Ozon обновлены. Скопируйте несохранённые правки и перезагрузите карточку перед сохранением, чтобы не вернуть старый адрес или трек-номер.'
                     : 'Данные Ozon обновлены. Обновите карточку для просмотра изменений.';
             }
         }, {once: true});
@@ -94,7 +147,7 @@
             if (pending || !dialog.open || !target) return;
             const body = form ? new URLSearchParams(new FormData(form)) : null;
             const operation = body?.get('operation');
-            writing = ['create', 'approve', 'cancel', 'sync', 'refresh'].includes(operation);
+            writing = ['create', 'approve', 'cancel', 'sync', 'refresh', 'pick_save', 'recover'].includes(operation);
             const controller = new AbortController();
             pending = controller;
             const timer = setTimeout(() => controller.abort(), 90000);
@@ -105,7 +158,7 @@
             content.inert = true;
             content.setAttribute('aria-busy', 'true');
             notice.hidden = false;
-            notice.textContent = form ? 'Выполняем запрос…' : 'Загружаем отгрузки…';
+            notice.textContent = form ? 'Выполняем запрос…' : creating ? 'Загружаем поиск ПВЗ…' : 'Загружаем отгрузки…';
             try {
                 const response = await fetch(target.href, {
                     method: form ? 'POST' : 'GET', body,
@@ -130,6 +183,7 @@
                 const doc = new DOMParser().parseFromString(html, 'text/html');
                 const fragment = doc.body.firstElementChild;
                 if (!fragment?.matches('.ch-oz-orders') || fragment.dataset.orderId !== orderId
+                    || (creating && fragment.dataset.shipmentId !== '0')
                     || (fragment.dataset.shipmentId && fragment.dataset.shipmentId !== (target.searchParams.get('shipment_id') || '0'))
                     || fragment.querySelector('script, iframe, object, embed')) throw new Error();
                 // Do not duplicate the parent page's Bitrix session field IDs.
@@ -153,6 +207,16 @@
         }
 
         content.addEventListener('click', event => {
+            const choice = event.target.closest('button[data-ozon-choice]');
+            if (creating && choice && !pending) {
+                event.preventDefault();
+                if (selectPoint(trigger, choice)) dialog.close();
+                else {
+                    notice.hidden = false;
+                    notice.textContent = 'Не удалось привязать ПВЗ к форме заказа. Проверьте форму и выбранный пункт.';
+                }
+                return;
+            }
             const link = event.target.closest('a[href]');
             if (!link) return;
             event.preventDefault();

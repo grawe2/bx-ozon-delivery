@@ -90,6 +90,7 @@ same(Api::$calls[0], [1, '/v1/delivery/map', [
 
 $point = [
     'map_point_id' => 42, 'address' => ' Москва, дом 1 ', 'name' => 'ПВЗ',
+    'description' => ' Вход со двора, под вывеской Ozon. ',
     'coordinates' => ['lat' => 55.7, 'long' => 37.6],
     'working_hours' => [
         ['date' => '2026-03-01T22:00:00Z', 'periods' => [
@@ -98,12 +99,13 @@ $point = [
             ['min' => ['hours' => 29], 'max' => ['hours' => 22]],
         ]],
         ['date' => '2026-02-31', 'periods' => [['min' => ['hours' => 1], 'max' => ['hours' => 2]]]],
+        ['date' => '2026-03-02', 'periods' => []],
     ],
 ];
 Api::$reply = ['points' => [
     ['enabled' => false, 'delivery_method' => ['map_point_id' => 44] + $point],
     ['enabled' => true, 'delivery_method' => ['map_point_id' => 150] + $point],
-    ['enabled' => true, 'delivery_method' => ['map_point_id' => 43] + $point],
+    ['enabled' => true, 'delivery_method' => ['map_point_id' => 43, 'description' => [], 'working_hours' => []] + $point],
     ['enabled' => true, 'delivery_method' => $point],
 ]];
 $response = Points::info(1, ['42', '43', '42', '44']);
@@ -111,8 +113,11 @@ same(Api::$calls[1], [1, '/v1/delivery/point/info', ['map_point_ids' => ['42', '
 same(array_column($response, 'id'), ['42', '43']);
 same($response[0], [
     'id' => '42', 'lat' => 55.7, 'lon' => 37.6, 'address' => 'Москва, дом 1',
-    'name' => 'ПВЗ', 'hours' => '01.03 09:00–12:30, 13:05–22:00',
+    'name' => 'ПВЗ', 'description' => 'Вход со двора, под вывеской Ozon.',
+    'hours' => '01.03 09:00–12:30, 13:05–22:00 · 02.03 выходной',
 ]);
+same($response[1]['description'], '');
+same($response[1]['hours'], '');
 same(Points::map(2, ['zoom' => '0'] + $bounds), [[2, 54.1, 37.0, 56.0, 38.2, 0]]);
 same(Points::info(2, ['42', 42]), [[2, ['42']]]);
 same(count(Api::$calls), 2);

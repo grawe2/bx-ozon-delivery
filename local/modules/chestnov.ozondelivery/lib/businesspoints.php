@@ -230,7 +230,7 @@ final class BusinessPoints
                 $rows[$key] = [
                     'POINT_ID' => $key, 'LATITUDE' => $lat, 'LONGITUDE' => $lon, 'ADDRESS' => $address,
                     'TITLE' => trim((string)($point['name'] ?? '')) ?: 'ПВЗ Ozon',
-                    'HOURS' => self::hours($point['schedule'] ?? []),
+                    'HOURS' => self::hours((array)($point['schedule'] ?? [])),
                 ];
             }
             if ($ids) {
@@ -243,21 +243,34 @@ final class BusinessPoints
     private static function hours(array $schedule): string
     {
         $days = [];
-        foreach (array_slice($schedule, 0, 7) as $day) {
-            if (!preg_match('/^\d{4}-(\d\d)-(\d\d)$/D', $day['date'] ?? '', $date)) {
+        foreach ($schedule as $day) {
+            $iso = $day['date'] ?? null;
+            if (!is_string($iso) || !preg_match('/^(\d{4})-(\d\d)-(\d\d)$/D', $iso, $date)
+                || !checkdate((int)$date[2], (int)$date[3], (int)$date[1]) || !is_array($day['periods'] ?? null)) {
                 continue;
             }
             $times = [];
-            foreach ($day['periods'] ?? [] as $period) {
-                $from = substr((string)($period['from_local'] ?? ''), 0, 5);
-                $to = substr((string)($period['to_local'] ?? ''), 0, 5);
-                if (preg_match('/^\d\d:\d\d-\d\d:\d\d$/D', $from . '-' . $to)) {
+            foreach ($day['periods'] as $period) {
+                $from = self::clock($period['from_local'] ?? null);
+                $to = self::clock($period['to_local'] ?? null);
+                if ($from !== null && $to !== null) {
                     $times[] = $from . '–' . $to;
                 }
             }
-            $days[] = $date[2] . '.' . $date[1] . ' ' . ($times ? implode(', ', $times) : 'выходной');
+            if (!$day['periods'] || $times) {
+                $days[$iso] = $date[3] . '.' . $date[2] . ' ' . ($times ? implode(', ', $times) : 'выходной');
+            }
         }
-        return implode(' · ', $days);
+        ksort($days);
+        return implode(' · ', array_slice($days, 0, 7));
+    }
+
+    private static function clock(mixed $value): ?string
+    {
+        if (!is_string($value) || !preg_match('/^(?:(?:[01]\d|2[0-3]):[0-5]\d(?::[0-5]\d)?|24:00(?::00)?)$/D', $value)) {
+            return null;
+        }
+        return substr($value, 0, 5);
     }
 
     private static function add(int $account, int $generation, array $rows): int

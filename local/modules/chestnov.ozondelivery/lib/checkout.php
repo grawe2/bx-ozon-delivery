@@ -82,18 +82,19 @@ final class Checkout
         return self::service((int)$shipment->getDeliveryId(), false);
     }
 
-    private static function properties(Order $order): array
+    public static function properties(Order $order): array
     {
         $props = $order->getPropertyCollection();
         return [
             'location' => $props->getDeliveryLocation() ?: $props->getItemByOrderPropertyCode('LOCATION'),
             'phone' => $props->getPhone() ?: $props->getItemByOrderPropertyCode('PHONE'),
             'email' => $props->getUserEmail() ?: $props->getItemByOrderPropertyCode('EMAIL'),
-            'address' => $props->getItemByOrderPropertyCode('ADDRESS') ?: $props->getItemByOrderPropertyCode('DELIVERY_ADDRESS'),
+            'address' => (is_callable([$props, 'getAddress']) ? $props->getAddress() : null)
+                ?: $props->getItemByOrderPropertyCode('ADDRESS') ?: $props->getItemByOrderPropertyCode('DELIVERY_ADDRESS'),
         ];
     }
 
-    private static function center(string $code): array
+    public static function center(string $code): array
     {
         if ($code !== '') {
             $row = LocationTable::getList([
@@ -137,7 +138,7 @@ final class Checkout
         }
     }
 
-    private static function cities(string $query): array
+    public static function cities(string $query): array
     {
         $query = trim($query);
         if (!preg_match('/^[\p{L}0-9 .-]{2,80}$/uD', $query)) {
@@ -162,7 +163,7 @@ final class Checkout
     }
 
     /** Only the shipment calculated by Bitrix supplies prices, SKUs and quantities. */
-    public static function capture(Shipment $shipment, int $delivery, int $account, string $key): string
+    public static function capture(Shipment $shipment, int $delivery, int $account, string $key, bool $dynamic = false): string
     {
         $order = $shipment->getCollection()->getOrder();
         $site = (string)$order->getSiteId();
@@ -171,14 +172,29 @@ final class Checkout
         $items = Cargo::fromShipment($shipment, $account);
         $hash = self::fingerprint($items, $account, $location);
         $state = &$_SESSION[self::SESSION][$site][$delivery];
-        if (($state['hash'] ?? '') !== $hash || ($state['until'] ?? 0) < time()) {
-            $state = compact('account','location','items','hash');
+        if (($state['hash'] ?? '') !== $hash || ($state['until'] ?? 0) < time() || ($state['dynamic'] ?? null) !== $dynamic) {
+            // Bitrix can price an intermediate basket while recalculating the final order.
+            // Keep at most one confirmed quote, and restore it only for exactly the same basket.
+            $saved = null;
+            if ($dynamic && !empty($state['dynamic']) && $state['account'] === $account && $state['until'] >= time()) {
+                $saved = isset($state['fee'])
+                    ? array_intersect_key($state, array_flip(['hash','fee','point','expires','checked']))
+                    : ($state['saved'] ?? null);
+            }
+            $state = compact('account','location','items','hash','dynamic');
+            if (($saved['expires'] ?? 0) > time()) {
+                if ($saved['hash'] === $hash) {
+                    $state += $saved;
+                } else {
+                    $state['saved'] = $saved;
+                }
+            }
         }
         $state['until'] = time() + self::TTL;
         [$lat, $lon] = self::center($location);
         $attrs = compact('delivery','site','location','lat','lon','key');
         $attrs['city'] = self::cityQuery($location);
-        $attrs['revision'] = substr($hash, 0, 16);
+        $attrs['revision'] = substr($hash, 0, 16) . ($dynamic ? 'd' : '');
         foreach ($props as $role=>$property) {
             $attrs[$role . '-id'] = $property ? (int)$property->getPropertyId() : 0;
         }
@@ -188,6 +204,14 @@ final class Checkout
         }
         self::assets();
         return self::$markers[$delivery] = $html . '></div>';
+    }
+
+    public static function selectedPrice(Shipment $shipment, int $delivery): ?float
+    {
+        $site = (string)$shipment->getCollection()->getOrder()->getSiteId();
+        $state = $_SESSION[self::SESSION][$site][$delivery] ?? [];
+        return !empty($state['dynamic']) && ($state['expires'] ?? 0) > time() && isset($state['fee'])
+            ? $state['fee'] / 100 : null;
     }
 
     private static function throttle(string $action): void
@@ -219,6 +243,15 @@ final class Checkout
         }
         if ($action === 'restore') {
             return ['point'=>($state['expires'] ?? 0) > time() ? $state['point'] : null];
+        }
+        if ($action === 'clear') {
+            if (isset($state['saved']['point']) && $state['saved']['point']['id'] === ($input['point'] ?? null)) {
+                unset($state['saved']);
+            }
+            if (isset($state['point']) && $state['point']['id'] === ($input['point'] ?? null)) {
+                unset($state['point'], $state['expires'], $state['fee']);
+            }
+            return [];
         }
         $phone = Phone::normalize((string)($input['phone'] ?? ''));
         if ($action === 'check') {
@@ -253,10 +286,17 @@ final class Checkout
                 throw new \DomainException('Этот ПВЗ недоступен. Выберите другой.');
             }
             $quote = Delivery::checkout($account, $state['items'], $id, $phone);
-            $state['point'] = [
+            $point = [
                 'id'=>$id, 'address'=>$info['address'], 'name'=>$info['name'], 'phone'=>$phone,
+                'hours'=>$info['hours'] ?? '', 'description'=>$info['description'] ?? '',
                 'eta'=>$quote['eta'], 'emailRequired'=>!empty($quote['email_required']),
             ];
+            if (!empty($state['dynamic'])) {
+                $state['fee'] = Business::tariff($quote);
+                $point['costText'] = number_format($state['fee'] / 100, 2, ',', ' ') . ' ₽';
+            }
+            unset($state['saved']);
+            $state['point'] = $point;
             $state['expires'] = time() + self::TTL;
             return ['point'=>$state['point']];
         }
@@ -272,12 +312,24 @@ final class Checkout
         $key = spl_object_id($order);
         unset(self::$pending[$key]);
         try {
+            $site = (string)$order->getSiteId();
+            $adminOrder = defined('ADMIN_SECTION') && ADMIN_SECTION === true;
+            $manual = [];
             foreach ($order->getShipmentCollection() as $shipment) {
                 if ($shipment->isSystem() || !($account = self::accountId($shipment))) {
                     continue;
                 }
-                $site = (string)$order->getSiteId();
                 $delivery = (int)$shipment->getDeliveryId();
+                if ($adminOrder) {
+                    if (!Access::canCreate($site)) {
+                        throw new \DomainException('Нет права выбирать доставку Ozon для нового заказа.');
+                    }
+                    if (self::service($delivery, true) !== $account) {
+                        throw new \DomainException('Выберите действующую службу Ozon.');
+                    }
+                    $manual[] = compact('shipment','account','site','delivery');
+                    continue;
+                }
                 $state = $_SESSION[self::SESSION][$site][$delivery] ?? [];
                 $point = $state['point'] ?? null;
                 $props = self::properties($order);
@@ -298,10 +350,21 @@ final class Checkout
                 if ($point['emailRequired'] && (!$props['email'] || !filter_var($props['email']->getValue(), FILTER_VALIDATE_EMAIL))) {
                     throw new \DomainException('Для получения в Ozon укажите электронную почту.');
                 }
+                $dynamic = (Manager::getById($delivery)['CONFIG']['MAIN']['TARIFF'] ?? '') === 'ozon';
+                if ($dynamic !== !empty($state['dynamic']) || ($dynamic && (!isset($state['fee'])
+                    || (int)round((float)$shipment->getField('BASE_PRICE_DELIVERY') * 100) !== $state['fee']))) {
+                    throw new \DomainException('Стоимость доставки изменилась. Пересчитайте заказ и подтвердите новый тариф.');
+                }
                 if ($props['address'] && !$props['address']->setValue($point['address'])->isSuccess()) {
                     throw new \DomainException('Не удалось записать адрес ПВЗ в заказ.');
                 }
                 self::$pending[$key][] = compact('shipment','account','point','site','delivery');
+            }
+            foreach ($manual as $draft) {
+                // A new order form has only one picker, and unsaved shipment IDs are indistinguishable.
+                $point = count($manual) === 1 ? Manage::newPoint($order, $draft['shipment'], $draft['account'])
+                    : ['pending'=>true, 'id'=>''];
+                self::$pending[$key][] = $draft + ['point'=>$point, 'manual'=>true];
             }
         } catch (\Throwable $e) {
             unset(self::$pending[$key]);
@@ -324,7 +387,9 @@ final class Checkout
             $shipment = $data['shipment'];
             try {
                 Shipments::bind((int)$order->getId(), (int)$shipment->getId(), $data['account'], $data['point']);
-                unset($_SESSION[self::SESSION][$data['site']][$data['delivery']]);
+                if (empty($data['manual'])) {
+                    unset($_SESSION[self::SESSION][$data['site']][$data['delivery']]);
+                }
             } catch (\Throwable) {
                 \CEventLog::Add([
                     'SEVERITY'=>'ERROR', 'AUDIT_TYPE_ID'=>'CHESTNOV_OZON_BIND', 'MODULE_ID'=>'chestnov.ozondelivery',

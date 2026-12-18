@@ -25,7 +25,75 @@
         const raw = String(value || '').trim();
         if (!/^\+?[\d ()-]+$/.test(raw)) return '';
         const digits = raw.replace(/\D/g, '');
+        // У неполного номера с маской уже может быть 10 цифр вместе с кодом страны.
+        if (/^\+/.test(raw) && !/^7\d{10}$/.test(digits)) return '';
         return /^(?:7|8)?\d{10}$/.test(digits) ? '7' + digits.slice(-10) : '';
+    }
+
+    function maskPhone(value, input) {
+        const raw = value.replace(/\s/g, ' ').replace(/[‐‑–—]/g, '-');
+        const digits = raw.replace(/\D/g, '');
+        const prefix = /^[78]/.test(digits) && (digits.length !== 10 || /^\s*(?:\+|[78]\s*\()/.test(raw));
+        const local = digits.slice(Number(prefix));
+        // Не превращаем длинные и иностранные номера в чужой российский номер.
+        if (!/^\s*\+?[\d ()-]*$/.test(raw) || local.length > 10 || (/^\s*\+/.test(raw) && !digits.startsWith('7'))) return raw;
+        let formatted = digits ? '+7' : '';
+        if (local) formatted += ' (' + local.slice(0, 3);
+        if (local.length > 3) formatted += ') ' + local.slice(3, 6);
+        if (local.length > 6) formatted += '-' + local.slice(6, 8);
+        if (local.length > 8) formatted += '-' + local.slice(8);
+        if (input && formatted !== input.value) {
+            // Сохраняем позицию среди цифр, даже если на пути появилась скобка или дефис.
+            const left = raw.slice(0, input.selectionStart).replace(/\D/g, '').length;
+            const index = Math.max(0, left - Number(prefix));
+            const caret = [...formatted.matchAll(/\d/g)][index + 1]?.index ?? formatted.length;
+            input.value = formatted;
+            input.setSelectionRange(caret, caret);
+        }
+        return formatted;
+    }
+
+    function deletePhoneDigit(event) {
+        const input = event.target;
+        if (!input.value.startsWith('+7') || !event.cancelable) return;
+        const back = event.inputType === 'deleteContentBackward';
+        if (!back && event.inputType !== 'deleteContentForward') return;
+        let start = input.selectionStart, end = input.selectionEnd;
+        if (start !== end) return;
+        if (input.value === '+7') return input.select();
+        // Backspace и Delete удаляют ближайшую цифру, пропуская разделители.
+        if (back) {
+            while (start > 2 && !/\d/.test(input.value[start - 1])) start--;
+            if (start <= 2) return event.preventDefault();
+            input.setSelectionRange(start - 1, end);
+        } else {
+            end = Math.max(2, end);
+            while (end < input.value.length && !/\d/.test(input.value[end])) end++;
+            input.setSelectionRange(Math.max(2, start), end + 1);
+        }
+    }
+
+    function pointCard(point) {
+        const card = element('div', 'card');
+        const title = point.name && point.name !== point.address ? point.name : 'ПВЗ Ozon';
+        card.append(element('strong', 'name', title), element('div', 'address', point.address));
+        if (point.description && point.description !== title && point.description !== point.address) {
+            card.append(element('div', 'description', point.description));
+        }
+        if (point.hours) {
+            const days = point.hours.split(' · ');
+            if (days.length === 1) {
+                card.append(element('div', 'hours', 'Часы работы ' + point.hours));
+            } else {
+                const hours = element('details', 'hours');
+                hours.append(element('summary', '', 'Часы работы'));
+                for (const day of days) hours.append(element('div', '', day));
+                card.append(hours);
+            }
+        }
+        if (point.eta) card.append(element('div', 'eta', 'Срок доставки ' + point.eta));
+        if (point.costText) card.append(element('strong', 'cost', 'Тариф Ozon ' + point.costText));
+        return card;
     }
 
     function coords(lat, lon) {
@@ -158,9 +226,7 @@
             for (const point of results.values()) {
                 if (query && !(point.address + ' ' + point.name).toLowerCase().includes(query)) continue;
                 const row = element('div', 'item');
-                row.append(element('strong', '', point.name || 'ПВЗ Ozon'));
-                row.append(element('div', '', point.address));
-                if (point.hours) row.append(element('small', 'hours', point.hours));
+                row.append(pointCard(point));
                 const pick = button('Выбрать', () => select(point));
                 pick.setAttribute('aria-label', 'Выбрать ' + point.address);
                 row.append(pick);
@@ -446,6 +512,38 @@
         return form.querySelector('[name="ORDER_PROP_' + id + '"], [name="ORDER_PROP_' + id + '[]"], #soa-property-' + id);
     }
 
+    function unlock(state, field) {
+        if (!field) return;
+        if (field.hasAttribute('data-coz-locked')) {
+            field.readOnly = false;
+            field.removeAttribute('data-coz-locked');
+        }
+        if (state.point && field.value === state.point.address) field.value = state.original ?? '';
+    }
+
+    function lock(state, field) {
+        if (state.addressField !== field) unlock(state, state.addressField);
+        state.addressField = field;
+        if (state.original === undefined) state.original = field.value;
+        // Не снимаем чужой readonly при возврате к другой службе доставки.
+        if (!field.readOnly) {
+            field.readOnly = true;
+            field.setAttribute('data-coz-locked', '');
+        }
+    }
+
+    // Только явный выбор и сброс тарифа. При перерисовке формы и restore не вызываем.
+    function recalculate(state) {
+        const component = window.BX?.Sale?.OrderAjaxComponent || window.BX?.saleOrderAjax;
+        if (typeof component?.sendRequest === 'function') {
+            component.sendRequest();
+        } else {
+            const field = property(state.form, state.cfg.addressId)
+                || state.form.querySelector('input[name="' + fieldName + '"]');
+            field?.dispatchEvent(new Event('change', {bubbles: true}));
+        }
+    }
+
     function sync(state, notify = false) {
         const {form, cfg, point, tel} = state;
         let hidden = form.querySelector('input[name="' + fieldName + '"]');
@@ -460,8 +558,13 @@
             const widget = widgets.get(node);
             if (!widget) continue;
             if (widget.input.value !== tel) widget.input.value = tel;
-            const summary = point ? [point.name, point.address, point.eta].filter(Boolean).join(' · ') : 'Пункт выдачи не выбран';
-            if (widget.summary.textContent !== summary) widget.summary.textContent = summary;
+            if (widget.point !== point || widget.message !== state.message) {
+                widget.summary.replaceChildren(point ? pointCard(point) : state.message || 'Пункт выдачи не выбран');
+                widget.point = point;
+                widget.message = state.message;
+            }
+            widget.clear.hidden = !point;
+            widget.open.disabled = !!state.clearing;
             widget.hint.hidden = !state.emailRequired || !!property(form, cfg.emailId)?.value;
             const label = point ? 'Изменить пункт выдачи' : 'Выбрать пункт выдачи';
             if (widget.open.textContent !== label) widget.open.textContent = label;
@@ -469,15 +572,18 @@
         if (!point) return;
         const address = property(form, cfg.addressId), contact = property(form, cfg.phoneId);
         const changed = [];
-        if (address && address.value !== point.address) {
-            if (state.original === undefined) state.original = address.value;
-            address.value = point.address;
-            changed.push(address);
+        if (address) {
+            lock(state, address);
+            if (address.value !== point.address) {
+                address.value = point.address;
+                changed.push(address);
+            }
         }
         if (contact && phone(contact.value) !== phone(tel)) {
             contact.value = tel;
             changed.push(contact);
         }
+        if (notify && point.costText) return recalculate(state);
         if (notify) for (const field of changed) {
             field.dispatchEvent(new Event('input', {bubbles: true}));
             field.dispatchEvent(new Event('change', {bubbles: true}));
@@ -486,8 +592,9 @@
 
     function setPoint(state, point, notify) {
         if (!point?.id || !point.address) return;
-        if (!phone(state.tel) && phone(point.phone)) state.tel = '+' + phone(point.phone);
+        if (!phone(state.tel) && phone(point.phone)) state.tel = maskPhone('+' + phone(point.phone));
         if (typeof point.emailRequired === 'boolean') state.emailRequired = point.emailRequired;
+        state.message = '';
         state.point = point;
         sync(state, notify);
     }
@@ -496,19 +603,44 @@
         state.close?.();
         state.restore.abort();
         const address = property(state.form, state.cfg.addressId);
-        if (state.point && address && address.value === state.point.address) address.value = state.original || '';
+        unlock(state, state.addressField);
+        if (address !== state.addressField) unlock(state, address);
+        state.addressField = null;
         state.form.querySelector('input[name="' + fieldName + '"]')?.remove();
         state.original = undefined;
         state.point = null;
     }
 
+    async function clearPoint(state) {
+        const point = state.point;
+        if (!point) return;
+        reset(state);
+        state.emailRequired = false;
+        state.clearing = true;
+        state.message = 'Сбрасываем выбранный пункт…';
+        sync(state);
+        try {
+            await request(state, 'clear', {point: point.id});
+            state.message = '';
+            if (point.costText && forms.get(state.form) === state) recalculate(state);
+        } catch {
+            state.message = 'Не удалось сбросить пункт на сервере. Выберите ПВЗ заново.';
+        } finally {
+            state.clearing = false;
+            if (forms.get(state.form) === state) sync(state);
+        }
+    }
+
     function changePhone(state, value) {
         if (state.tel === value) return;
-        if (!phone(value) || phone(state.tel) !== phone(value)) {
-            state.emailRequired = false;
-            reset(state);
-        }
+        const changed = !phone(value) || phone(state.tel) !== phone(value);
         state.tel = value;
+        if (changed) {
+            state.emailRequired = false;
+            state.restore.abort();
+            state.close?.();
+            if (state.point) return clearPoint(state);
+        }
         sync(state);
     }
 
@@ -518,7 +650,6 @@
         const input = element('input', 'input');
         input.type = 'tel';
         input.autocomplete = 'tel';
-        input.maxLength = 24;
         input.placeholder = '+7 (999) 000-00-00';
         const label = element('label', 'label', 'Телефон получателя');
         label.append(input);
@@ -538,15 +669,19 @@
             state.restore.abort();
             chooser(state);
         });
-        input.addEventListener('input', () => {
+        input.addEventListener('beforeinput', deletePhoneDigit);
+        input.addEventListener('input', event => {
             input.setCustomValidity('');
-            changePhone(state, input.value);
+            // После удаления последних цифр в поле может остаться один код страны.
+            const fullNumber = state.tel === '+7' && event.data && phone(maskPhone(event.data));
+            changePhone(state, maskPhone(fullNumber ? event.data : input.value, input));
         });
         input.addEventListener('keydown', event => {
             if (event.key === 'Enter') { event.preventDefault(); open.click(); }
         });
-        widgets.set(node, {state, input, summary, open, hint});
-        node.replaceChildren(label, summary, hint, open);
+        const clear = button('Сбросить выбор', () => clearPoint(state), 'link');
+        widgets.set(node, {state, input, summary, open, hint, clear, point: false});
+        node.replaceChildren(label, summary, hint, open, clear);
     }
 
     // Битрикс и Аспро заменяют блоки формы при пересчёте и могут выводить два описания.
@@ -586,7 +721,7 @@
             }
             if (!cfg) continue;
             if (!state) {
-                const tel = property(form, cfg.phoneId)?.value || '';
+                const tel = maskPhone(property(form, cfg.phoneId)?.value || '');
                 state = {form, id, tel, cfg: {...cfg, location}, restore: new AbortController()};
                 forms.set(form, state);
                 request(state, 'restore', {}, state.restore.signal).then(({point}) => {
@@ -613,7 +748,7 @@
         });
         function updatePhone(event) {
             for (const state of forms.values()) {
-                if (event.target === property(state.form, state.cfg.phoneId)) changePhone(state, event.target.value);
+                if (event.target === property(state.form, state.cfg.phoneId)) changePhone(state, maskPhone(event.target.value));
             }
         }
         document.addEventListener('change', event => {

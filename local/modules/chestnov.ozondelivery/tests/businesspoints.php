@@ -142,12 +142,24 @@ namespace Chestnov\OzonDelivery {
     BusinessPoints::sync(1);
     check(count(PointTable::$rows) === 2, 'Rollback partial additions');
     PointTable::$fail = false;
-    page([item(10), item(12), item(13)], [point(10), point(12, 55.75581), point(13, 51)]);
+    $point = point(13, 51);
+    $point['schedule'] = [
+        ['date' => '2026-07-15', 'periods' => []],
+        ['date' => '2026-02-31', 'periods' => []],
+        ['date' => '2026-07-16', 'periods' => [['from_local' => '11:00', 'to_local' => '25:00']]],
+        ['date' => '2026-07-14', 'periods' => [
+            ['from_local' => '09:30', 'to_local' => '13:00'],
+            ['from_local' => '14:00:00', 'to_local' => '24:00:00'],
+        ]],
+    ];
+    page([item(10), item(12), item(13)], [point(10), point(12, 55.75581), $point]);
     BusinessPoints::sync(1);
     check(Api::$requests[count(Api::$requests) - 2][2]['pagination']['cursor'] === 'page2', 'Resume cursor');
     $points = BusinessPoints::info(1, [12, 10, 11, 8, 13]);
     check(array_column($points, 'id') === ['12', '10', '13'], 'Publish generation, preserve requested order');
     check($points[0]['hours'] === '14.07 09:00–21:00', 'Schedule');
+    check($points[2]['name'] === 'PVZ 13' && $points[2]['address'] === 'Address 13', 'Business point card');
+    check($points[2]['hours'] === '14.07 09:30–13:00, 14:00–24:00 · 15.07 выходной', 'Local hours and non-working days');
     $groups = BusinessPoints::map(1, 55, 37, 56, 38, 11);
     check(count($groups) === 1 && $groups[0]['count'] === 2 && $groups[0]['ids'] === ['10', '12'], 'Map bounds and cluster');
     check(BusinessPoints::info(2, [10]) === [], 'Separate accounts');

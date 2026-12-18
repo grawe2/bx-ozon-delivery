@@ -21,33 +21,62 @@ final class Orders
         'APPROVED' => 'Сборка подтверждена',
         'CANCELLING' => 'Ожидаем подтверждения отмены',
         'CANCELLED' => 'Отмена подтверждена Ozon',
+        'DELIVERED' => 'Доставлено',
     ];
+
+    private const POSTING_STATUSES = [
+        'unknown' => 'Статус не определён',
+        'created' => 'Отправление создано',
+        'forming' => 'Идёт сборка',
+        'forming_failed' => 'Ошибка сборки',
+        'ready_for_shipping' => 'Готово к отгрузке',
+        'in_container' => 'В грузоместе',
+        'acceptance_in_progress' => 'Идёт приёмка',
+        'on_way' => 'В пути',
+        'not_accepted_to_delivery' => 'Не принято в сортировочном центре',
+        'in_delivery_point' => 'В пункте выдачи',
+        'in_courier_service' => 'У курьера',
+        'delivered' => 'Доставлено',
+        'canceled' => 'Отменено',
+    ];
+    private const CANCELLATION_STATUSES = ['Подтверждена', 'Отклонена', 'На подтверждении', 'Ожидает обработки'];
 
     public static function onAdminContextMenuShow(&$items): void
     {
-        global $APPLICATION, $USER;
-        if (!is_array($items) || !$USER || !$USER->IsAdmin()
-            || !in_array(basename($APPLICATION->GetCurPage()), ['sale_order_view.php', 'sale_order_edit.php'], true)) {
+        global $APPLICATION;
+        $page = basename($APPLICATION->GetCurPage());
+        if (!is_array($items) || !in_array($page, ['sale_order_view.php', 'sale_order_edit.php', 'sale_order_create.php'], true)) {
             return;
         }
         try {
-            $id = (int)Context::getCurrent()->getRequest()->getQuery('ID');
-            if ($id < 1) {
+            if (!Access::canUse()) {
                 return;
             }
-            $rows = Shipments::page($id, 1)['rows'];
-            if (!$rows) {
-                return;
+            $id = (int)Context::getCurrent()->getRequest()->getQuery('ID');
+            $new = $page === 'sale_order_create.php' || ($page === 'sale_order_edit.php' && $id < 1);
+            if ($new) {
+                if (!Access::canWrite()) {
+                    return;
+                }
+                $query = '&new_order=Y';
+            } else {
+                if ($id < 1 || !Access::canView($id)) {
+                    return;
+                }
+                $rows = Shipments::page($id, 1)['rows'];
+                if (!$rows && !Manage::candidates($id)) {
+                    return;
+                }
+                $query = '&order_id=' . $id . (count($rows) === 1 ? '&shipment_id=' . (int)$rows[0]['SHIPMENT_ID'] : '');
             }
             $assets = Asset::getInstance();
             $assets->addCss('/local/modules/chestnov.ozondelivery/assets/admin-orders.css');
             $assets->addJs('/local/modules/chestnov.ozondelivery/assets/admin-orders.js');
             $items[] = [
-                'TEXT' => 'Ozon Доставка',
-                'TITLE' => 'Управление отправлениями Ozon для заказа №' . $id,
+                'TEXT' => $new ? 'Выбрать ПВЗ Ozon' : 'Ozon Доставка',
+                'TITLE' => $new ? 'Выбрать пункт выдачи Ozon для нового заказа' : 'Управление отправлениями Ozon для заказа №' . $id,
                 'LINK' => '/bitrix/admin/chestnov_ozon_orders.php?lang=' . rawurlencode(LANGUAGE_ID)
-                    . '&order_id=' . $id . (count($rows) === 1 ? '&shipment_id=' . (int)$rows[0]['SHIPMENT_ID'] : '')
-                    . '&from_order=Y',
+                    . $query . '&from_order=Y',
             ];
         } catch (Throwable) {
             // A missing module table must never interrupt the standard sale order screen.
@@ -92,6 +121,9 @@ final class Orders
     {
         if ($row['STATE'] !== 'READY' || !empty($row['OZON_NUMBER'])) {
             throw new RuntimeException('Создание для этой отгрузки уже запрашивали.');
+        }
+        if (empty($row['POINT_ID'])) {
+            throw new RuntimeException('Выберите ПВЗ Ozon для этой отгрузки.');
         }
         [$order, $shipment] = self::shipment($row);
         if ($order->isCanceled() || $shipment->getField('CANCELED') === 'Y' || $shipment->getField('DEDUCTED') === 'Y'
@@ -159,7 +191,7 @@ final class Orders
                 ? Api::post((int)$row['ACCOUNT_ID'], '/v1/order/create', $data['payload'], $uuid)
                 : Api::post((int)$row['ACCOUNT_ID'], '/v2/order/create', $data['payload']);
             $number = trim((string)($result['order_number'] ?? ''));
-            if (!preg_match('/^[a-zA-Z0-9._\/-]{1,100}$/D', $number) || !empty($result['error'])) {
+            if (!self::validNumber($number) || !empty($result['error'])) {
                 throw new RuntimeException('Ответ не содержит подтверждённого номера заказа.');
             }
         } catch (Throwable $e) {
@@ -213,15 +245,41 @@ final class Orders
     public static function posting(array $row): string
     {
         $numbers = json_decode((string)($row['POSTINGS'] ?? ''), true);
-        if ($row['MODE'] !== 'business' || !is_array($numbers) || count($numbers) !== 1 || empty($numbers[0])) {
+        if ($row['MODE'] !== 'business' || !is_array($numbers) || count($numbers) !== 1
+            || !self::validNumber($numbers[0] ?? null)) {
             throw new RuntimeException('Нет единственного номера отправления Ozon для этой операции.');
         }
         return (string)$numbers[0];
     }
 
+    private static function validNumber(mixed $number): bool
+    {
+        return is_string($number) && preg_match('/^[a-zA-Z0-9._\/-]{1,100}$/D', $number) === 1;
+    }
+
+    public static function isTerminal(array $row): bool
+    {
+        return in_array($row['STATE'], ['CANCELLED', 'DELIVERED'], true)
+            || in_array(strtolower((string)($row['REMOTE_STATUS'] ?? '')), ['delivered', 'canceled', 'Подтверждена'], true);
+    }
+
+    public static function canCancel(array $row): bool
+    {
+        return !empty($row['OZON_NUMBER']) && in_array($row['STATE'], ['CREATED', 'APPROVED'], true)
+            && !self::isTerminal($row)
+            && !in_array(strtolower((string)($row['REMOTE_STATUS'] ?? '')), ['in_courier_service', 'unknown'], true);
+    }
+
+    public static function canRefresh(array $row): bool
+    {
+        return !empty($row['OZON_NUMBER']) && !self::isTerminal($row)
+            && ($row['STATE'] === 'CANCELLING' || ($row['MODE'] === 'business'
+                && in_array($row['STATE'], ['CREATED', 'APPROVING', 'APPROVED'], true)));
+    }
+
     private static function actionable(array $row): void
     {
-        if (!in_array($row['STATE'], ['CREATED', 'APPROVED'], true) || empty($row['OZON_NUMBER'])) {
+        if (!self::canCancel($row)) {
             throw new RuntimeException('Действие недоступно при текущем состоянии отправления.');
         }
     }
@@ -275,9 +333,17 @@ final class Orders
     public static function cancel(array $row, int $reason): void
     {
         $reasons = self::reasons($row);
+        $details = [];
         if ($row['MODE'] === 'business') {
             $path = '/v1/posting/cancel';
             $data = ['posting_number' => self::posting($row)];
+            // An open confirmation form can outlive the last poll and even the delivery.
+            $remote = self::readStatus((int)$row['ACCOUNT_ID'], $data['posting_number']);
+            [$state, $details] = self::verifiedStatus($row, $remote);
+            if ($state !== $row['STATE'] || !self::canCancel($details + $row)) {
+                Shipments::change($row, $state, $details);
+                throw new RuntimeException('Статус отправления изменился. Проверьте его перед отменой.');
+            }
         } else {
             if (!isset($reasons[$reason])) {
                 throw new RuntimeException('Выберите действующую причину отмены Ozon.');
@@ -285,7 +351,7 @@ final class Orders
             $path = '/v1/order/cancel';
             $data = ['order_number' => $row['OZON_NUMBER'], 'reason_id' => $reason];
         }
-        $claim = Shipments::change($row, 'CANCELLING');
+        $claim = Shipments::change($row, 'CANCELLING', $details);
         try {
             $response = Api::post((int)$row['ACCOUNT_ID'], $path, $data);
             if (($response['result'] ?? $response['success'] ?? null) === false) {
@@ -300,50 +366,135 @@ final class Orders
         }
     }
 
-    public static function refresh(array $row): string
+    public static function statusTitle(string $status): string
     {
-        if (empty($row['OZON_NUMBER'])) {
-            throw new RuntimeException('Нет номера заказа Ozon.');
-        }
-        $id = (int)$row['ACCOUNT_ID'];
-        $state = $row['STATE'];
-        if ($row['MODE'] === 'business') {
-            $posting = self::posting($row);
-            $reply = Api::post($id, '/v1/posting/info', ['posting_numbers' => [$posting]]);
-            foreach (($reply['postings'] ?? []) as $item) {
-                if (($item['posting_number'] ?? '') === $posting) {
-                    $status = $item['status'] ?? '';
-                    $deliveryAt = $item['delivery_at'] ?? null;
-                    break;
-                }
-            }
-        } elseif ($state === 'CANCELLING') {
-            $reply = Api::post($id, '/v1/order/cancel/status', ['order_number' => $row['OZON_NUMBER']]);
-            $status = $reply['state'] ?? '';
-        }
-        if (!isset($status) || !is_string($status) || $status === '') {
-            throw new RuntimeException('Статус Ozon не получен. Проверьте заказ в кабинете.');
-        }
-        $code = strtoupper($status);
-        if (($row['MODE'] === 'business' && $code === 'CANCELED')
-            || ($row['MODE'] !== 'business' && $status === 'Подтверждена')) {
-            $state = 'CANCELLED';
-        } elseif ($state === 'CANCELLING' && $row['MODE'] !== 'business' && $status === 'Отклонена') {
-            $state = 'CREATED';
-        } elseif ($row['MODE'] === 'business' && $state !== 'CANCELLING') {
-            $state = match ($code) {
-                'FORMING_FAILED' => 'CREATED',
-                'FORMING' => 'APPROVING',
-                'READY_FOR_SHIPPING', 'IN_CONTAINER', 'ACCEPTANCE_IN_PROGRESS', 'ON_WAY',
-                'IN_DELIVERY_POINT', 'IN_COURIER_SERVICE', 'DELIVERED', 'NOT_ACCEPTED_TO_DELIVERY' => 'APPROVED',
-                default => $state,
+        return self::POSTING_STATUSES[strtolower($status)] ?? $status;
+    }
+
+    public static function stateForStatus(string $mode, string $status, string $state = 'CREATED'): string
+    {
+        if ($mode === 'seller') {
+            return match ($status) {
+                'Подтверждена' => 'CANCELLED',
+                'Отклонена' => 'CREATED',
+                'На подтверждении', 'Ожидает обработки' => 'CANCELLING',
+                default => throw new RuntimeException('Неизвестный статус отмены Ozon.'),
             };
         }
-        $details = ['REMOTE_STATUS' => mb_substr($status, 0, 120)];
-        if (isset($deliveryAt) && is_string($deliveryAt)) {
-            $details['DELIVERY_AT'] = mb_substr($deliveryAt, 0, 80);
+        $code = strtolower($status);
+        if ($mode !== 'business' || !isset(self::POSTING_STATUSES[$code])) {
+            throw new RuntimeException('Неизвестный статус отправления Ozon.');
+        }
+        // A delivery can complete while a cancellation request is still pending.
+        if ($code === 'delivered' || $code === 'canceled') {
+            return $code === 'delivered' ? 'DELIVERED' : 'CANCELLED';
+        }
+        if ($state === 'CANCELLING') {
+            return $state;
+        }
+        return match ($code) {
+            'forming_failed' => 'CREATED',
+            'forming' => 'APPROVING',
+            'created', 'unknown' => $state,
+            default => 'APPROVED',
+        };
+    }
+
+    /** Seller exposes cancellation progress here, not the delivery state of a mixed FBO/FBS order. */
+    public static function readStatus(int $accountId, string $number): array
+    {
+        if (!self::validNumber($number)) {
+            throw new RuntimeException('Проверьте номер Ozon.');
+        }
+        $mode = Accounts::get($accountId)['MODE'];
+        if ($mode === 'business') {
+            return self::readPostings($accountId, [$number])[$number]
+                ?? throw new RuntimeException('Ozon не вернул данные указанного отправления.');
+        }
+        if ($mode !== 'seller') {
+            throw new RuntimeException('Неизвестный тип кабинета Ozon.');
+        }
+        $reply = Api::post($accountId, '/v1/order/cancel/status', ['order_number' => $number]);
+        $status = $reply['state'] ?? null;
+        if (!in_array($status, self::CANCELLATION_STATUSES, true)) {
+            throw new RuntimeException('Статус отмены Ozon не получен.');
+        }
+        return ['status' => $status, 'delivery_at' => '', 'order_number' => $number];
+    }
+
+    /** @internal One Delivery API call per account. Do not retain addresses or recipient data. */
+    public static function readPostings(int $accountId, array $numbers): array
+    {
+        if (!$numbers || count($numbers) > 100 || array_filter($numbers, [self::class, 'validNumber']) !== $numbers) {
+            throw new RuntimeException('Проверьте список отправлений Ozon.');
+        }
+        $numbers = array_values(array_unique($numbers));
+        $reply = Api::post($accountId, '/v1/posting/info', ['posting_numbers' => $numbers]);
+        $result = $seen = [];
+        foreach (is_array($reply['postings'] ?? null) ? $reply['postings'] : [] as $item) {
+            $number = $item['posting_number'] ?? null;
+            if (!in_array($number, $numbers, true)) {
+                continue;
+            }
+            if (isset($seen[$number])) {
+                unset($result[$number]);
+                continue;
+            }
+            $seen[$number] = true;
+            $status = $item['status'] ?? null;
+            $deliveryAt = $item['delivery_at'] ?? '';
+            if (!is_string($status) || !isset(self::POSTING_STATUSES[strtolower($status)])
+                || !self::validNumber($item['order_number'] ?? null)
+                || !is_string($deliveryAt) || strlen($deliveryAt) > 80
+                || ($deliveryAt !== '' && !preg_match('/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d)$/D', $deliveryAt))) {
+                continue;
+            }
+            $point = $item['delivery']['delivery_point_id'] ?? '';
+            $result[$number] = [
+                'status' => strtolower($status), 'delivery_at' => $deliveryAt,
+                'order_number' => $item['order_number'], 'posting_number' => $number,
+                'posting_external_id' => is_string($item['posting_external_id'] ?? null) ? $item['posting_external_id'] : '',
+                'order_external_id' => is_string($item['order_external_id'] ?? null) ? $item['order_external_id'] : '',
+                'delivery_point_id' => is_scalar($point) ? (string)$point : '',
+            ];
+        }
+        return $result;
+    }
+
+    private static function verifiedStatus(array $row, array $remote): array
+    {
+        if (!self::canRefresh($row) || ($remote['order_number'] ?? null) !== $row['OZON_NUMBER']
+            || ($row['MODE'] === 'business' && ($remote['posting_number'] ?? null) !== self::posting($row))) {
+            throw new RuntimeException('Ответ Ozon не соответствует текущей отгрузке.');
+        }
+        $status = $remote['status'];
+        $state = self::stateForStatus($row['MODE'], $status, $row['STATE']);
+        $details = ['REMOTE_STATUS' => $status];
+        if ($row['MODE'] === 'business' && $remote['delivery_at'] !== '') {
+            $details['DELIVERY_AT'] = $remote['delivery_at'];
+        }
+        return [$state, $details];
+    }
+
+    /** @internal Update the module binding using its original revision. No Sale or payment changes. */
+    public static function applyStatus(array $row, array $remote): bool
+    {
+        [$state, $details] = self::verifiedStatus($row, $remote);
+        if ($state === $row['STATE'] && !array_diff_assoc($details, $row)) {
+            return false;
         }
         Shipments::change($row, $state, $details);
-        return $status;
+        return true;
+    }
+
+    public static function refresh(array $row): string
+    {
+        if (!self::canRefresh($row)) {
+            throw new RuntimeException('Проверка недоступна при текущем состоянии отправления.');
+        }
+        $number = $row['MODE'] === 'business' ? self::posting($row) : $row['OZON_NUMBER'];
+        $remote = self::readStatus((int)$row['ACCOUNT_ID'], $number);
+        self::applyStatus($row, $remote);
+        return $remote['status'];
     }
 }

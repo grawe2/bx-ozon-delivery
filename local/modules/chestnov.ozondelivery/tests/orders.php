@@ -119,6 +119,21 @@ namespace Chestnov\OzonDelivery {
     use Bitrix\Sale\Shipment;
     use RuntimeException;
 
+    final class Access
+    {
+        public static bool $visible = true;
+        public static bool $write = true;
+        public static function canUse(): bool { return $GLOBALS['USER']->IsAdmin(); }
+        public static function canView(int $order): bool { return self::$visible; }
+        public static function canWrite(): bool { return self::$write; }
+    }
+
+    final class Manage
+    {
+        public static array $available = [];
+        public static function candidates(int $order): array { return self::$available[$order] ?? []; }
+    }
+
     final class Api
     {
         public static array $requests = [];
@@ -227,6 +242,10 @@ namespace Chestnov\OzonDelivery {
     Orders::onAdminContextMenuShow($menu);
     check(!$menu && !\Bitrix\Main\Page\Asset::$files, 'No popup outside linked admin orders');
     \Bitrix\Main\Context::$orderId = 8;
+    Access::$visible = false;
+    Orders::onAdminContextMenuShow($menu);
+    check(!$menu && !\Bitrix\Main\Page\Asset::$files, 'Order rights are checked before displaying the popup');
+    Access::$visible = true;
     Orders::onAdminContextMenuShow($menu);
     check(count($menu) === 1 && $menu[0]['LINK'] === '/bitrix/admin/chestnov_ozon_orders.php?lang=ru&order_id=8&from_order=Y',
         'Several shipments open a list for this order');
@@ -244,6 +263,24 @@ namespace Chestnov\OzonDelivery {
     Orders::onAdminContextMenuShow($menu);
     check(count($menu) === 1 && str_contains($menu[0]['LINK'], '&order_id=9&shipment_id=16&from_order=Y'),
         'A single shipment opens directly on the edit screen');
+    $menu = [];
+    \Bitrix\Main\Context::$orderId = 99;
+    Manage::$available = [99 => [1]];
+    Orders::onAdminContextMenuShow($menu);
+    check(count($menu) === 1 && str_contains($menu[0]['LINK'], '&order_id=99&from_order=Y'),
+        'Unbound shipments can be selected when a candidate exists');
+    \Bitrix\Main\Context::$orderId = 0;
+    foreach (['sale_order_create.php', 'sale_order_edit.php'] as $page) {
+        $menu = [];
+        $APPLICATION->page = $page;
+        Access::$write = false;
+        Orders::onAdminContextMenuShow($menu);
+        check(!$menu, 'Read-only access does not offer creation');
+        Access::$write = true;
+        Orders::onAdminContextMenuShow($menu);
+        check(count($menu) === 1 && str_contains($menu[0]['LINK'], '&new_order=Y&from_order=Y'),
+            'New order pickup point selection');
+    }
     $row = Shipments::find(11);
     $sale->paid = false;
     rejected(fn() => Orders::preview($row));
@@ -266,6 +303,7 @@ namespace Chestnov\OzonDelivery {
     rejected(fn() => Orders::preview(Shipments::find(11)));
     Shipments::bind(8, 11, 2, ['id' => '100']);
     check(Shipments::find(11)['POINT_ID'] === '90', 'Cannot rebind a submitted shipment');
+    rejected(fn() => Orders::refresh(Shipments::find(11)));
     $choices = [
         ['/v1/order/cancel/check', ['cancellable' => true]],
         ['/v1/cancel-reason/list-by-order', ['reasons' => [['id' => 508, 'name' => 'Пример']]]],
@@ -286,9 +324,10 @@ namespace Chestnov\OzonDelivery {
     Api::$queue = [
         ['/v1/order/create', ['order_number' => 'B-1', 'postings' => [['posting_number' => 'B-1-2']]]],
         ['/v1/posting/approve', []],
-        ['/v1/posting/info', ['postings' => [['posting_number' => 'B-1-2', 'status' => 'ready_for_shipping']]]],
+        ['/v1/posting/info', ['postings' => [['posting_number' => 'B-1-2', 'order_number' => 'B-1', 'status' => 'ready_for_shipping']]]],
+        ['/v1/posting/info', ['postings' => [['posting_number' => 'B-1-2', 'order_number' => 'B-1', 'status' => 'ready_for_shipping']]]],
         ['/v1/posting/cancel', []],
-        ['/v1/posting/info', ['postings' => [['posting_number' => 'B-1-2', 'status' => 'canceled']]]],
+        ['/v1/posting/info', ['postings' => [['posting_number' => 'B-1-2', 'order_number' => 'B-1', 'status' => 'canceled']]]],
     ];
     $review = Orders::preview($row);
     check($review['parcel']['cost']['amount'] === '125.20' && $review['parcel']['dimensions']['weight_g'] === 400,
@@ -320,6 +359,46 @@ namespace Chestnov\OzonDelivery {
     $sale->shipments[15] = new Shipment(1);
     Orders::syncTracking(Shipments::find(15));
     check($sale->shipments[15]->getField('TRACKING_NUMBER') === 'A-2', 'Local retry without duplicate');
-    check(Api::$queue === [] && count(Api::$requests) === 16, 'All requests match the expected routes');
+    check(Api::$queue === [] && count(Api::$requests) === 17, 'All requests match the expected routes');
+    check(Orders::stateForStatus('business', 'forming_failed', 'APPROVING') === 'CREATED', 'Assembly can be retried after failure');
+    check(Orders::stateForStatus('business', 'delivered', 'CANCELLING') === 'DELIVERED', 'Delivery beats a pending cancellation');
+    check(Orders::stateForStatus('seller', 'Отклонена', 'CANCELLING') === 'CREATED', 'Seller cancellation refused');
+    check(Orders::statusTitle('in_delivery_point') === 'В пункте выдачи', 'Russian status');
+    rejected(fn() => Orders::readStatus(2, 'B-1/??'));
+    $remote = ['posting_number' => 'B-2-1', 'order_number' => 'B-2', 'posting_external_id' => '8-17-1',
+        'delivery' => ['delivery_point_id' => 90, 'full_address' => 'ignored'],
+        'status' => 'in_courier_service', 'delivery_at' => '2027-01-07T12:30:00Z'];
+    $answer = static fn(array ...$entries) => ['/v1/posting/info', ['postings' => $entries]];
+    Api::$queue[] = $answer($remote);
+    $read = Orders::readStatus(2, 'B-2-1');
+    check($read['order_number'] === 'B-2' && $read['posting_external_id'] === '8-17-1'
+        && $read['delivery_point_id'] === '90' && !isset($read['delivery']), 'Read identifiers without address data');
+    foreach ([$answer($remote, $remote), $answer(['posting_number' => 'other'] + $remote),
+        $answer(['status' => 'bad'] + $remote), $answer(['delivery_at' => 'bad'] + $remote)] as $invalid) {
+        Api::$queue[] = $invalid;
+        rejected(fn() => Orders::readStatus(2, 'B-2-1'));
+    }
+    Shipments::bind(8, 17, 2, $point);
+    $binding = Shipments::change(Shipments::find(17), 'APPROVED', [
+        'OZON_NUMBER' => 'B-2', 'POSTINGS' => '["B-2-1"]', 'MODE' => 'business',
+    ]);
+    Api::$queue[] = $answer(['order_number' => 'other'] + $remote);
+    rejected(fn() => Orders::refresh($binding));
+    check(Shipments::find(17) === $binding, 'Mismatched order number refused');
+    Api::$queue[] = $answer($remote);
+    rejected(fn() => Orders::cancel($binding, 0));
+    $binding = Shipments::find(17);
+    check(!Orders::canCancel($binding) && Orders::canRefresh($binding), 'Courier shipment is no longer cancellable');
+    check($binding['DELIVERY_AT'] === $remote['delivery_at'], 'Delivery date stored');
+    Api::$queue[] = $answer($remote);
+    Orders::refresh($binding);
+    check(Shipments::find(17) === $binding, 'Unchanged status preserves form revision');
+    Api::$queue[] = $answer(['status' => 'delivered'] + $remote);
+    Orders::refresh($binding);
+    $binding = Shipments::find(17);
+    check($binding['STATE'] === 'DELIVERED' && Orders::isTerminal($binding), 'Terminal delivery recorded');
+    rejected(fn() => Orders::refresh($binding));
+    rejected(fn() => Orders::cancel($binding, 0));
+    check(Api::$queue === [], 'No writes for terminal shipments');
     echo "orders OK\n";
 }

@@ -1,7 +1,8 @@
 <?php
 defined('B_PROLOG_INCLUDED') && B_PROLOG_INCLUDED === true || die();
 global $USER;
-if (!$USER || !$USER->IsAdmin()) {
+if (!$USER || !\Bitrix\Main\Loader::includeModule('chestnov.ozondelivery')
+    || !\Bitrix\Main\Loader::includeModule('sale') || !\Chestnov\OzonDelivery\Access::canUse()) {
     return false;
 }
 
@@ -19,9 +20,9 @@ return [
             'text'=>'Отправления', 'title'=>'Заказы и операции Ozon',
             'url'=>'chestnov_ozon_orders.php?lang=' . LANGUAGE_ID,
         ],
-        [
+        ...($USER->IsAdmin() ? [[
             'text'=>'Подключения', 'title'=>'Кабинеты, артикулы и пункты выдачи',
             'url'=>'chestnov_ozon_accounts.php?lang=' . LANGUAGE_ID,
-        ],
+        ]] : []),
     ],
 ];

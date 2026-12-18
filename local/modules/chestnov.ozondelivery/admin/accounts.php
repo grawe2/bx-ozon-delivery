@@ -9,6 +9,9 @@ use Bitrix\Main\Context;
 use Bitrix\Main\Loader;
 use Chestnov\OzonDelivery\Accounts;
 use Chestnov\OzonDelivery\BusinessPoints;
+use Chestnov\OzonDelivery\StatusSync;
+use Chestnov\OzonDelivery\Audit;
+use Bitrix\Main\Config\Option;
 
 require_once $_SERVER['DOCUMENT_ROOT'] . '/bitrix/modules/main/include/prolog_admin_before.php';
 global $USER, $APPLICATION;
@@ -32,6 +35,8 @@ $h = static fn($value): string => htmlspecialcharsbx((string)$value);
 $scalar = static fn($value): string => is_string($value) ? trim($value) : '';
 $id = max(0, (int)$scalar($request->getQuery('edit')));
 $callback = $request->getQuery('state') !== null || $request->getQuery('code') !== null || $request->getQuery('error') !== null;
+$agent = '\\' . StatusSync::class . '::agent();';
+$installed = (bool)CAgent::GetList([], ['MODULE_ID'=>Audit::MODULE, 'NAME'=>$agent])->Fetch();
 
 // Only offer fields that belong to this particular catalog or SKU infoblock.
 $catalogs = [];
@@ -72,9 +77,17 @@ if ($request->isPost() || $callback) {
             $id = (int)$scalar($request->getPost('account_id'));
             $action = $scalar($request->getPost('operation'));
             switch ($action) {
+                case 'maintenance':
+                    if (!$installed && !CAgent::AddAgent($agent, Audit::MODULE, 'N', 300)) {
+                        throw new RuntimeException('Не удалось подключить проверку статусов. Проверьте агентов Битрикса.');
+                    }
+                    Option::set(Audit::MODULE, 'log_reads', $request->getPost('log_reads') === 'Y' ? 'Y' : 'N');
+                    $message = 'Настройки журнала сохранены. Агент проверки статусов зарегистрирован.';
+                    break;
                 case 'save':
-                    $values = $request->getPost('mapping');
-                    if (!is_array($values ?? []) || count($values ?? []) !== count($catalogs)) {
+                    $business = $scalar($request->getPost('mode')) === 'business';
+                    $values = $business ? [] : $request->getPost('mapping');
+                    if (!is_array($values ?? []) || (!$business && count($values ?? []) !== count($catalogs))) {
                         throw new RuntimeException('Получены не все настройки каталогов. Обновите страницу.');
                     }
                     $mapping = [];
@@ -146,6 +159,19 @@ if (is_array($notice)) {
     CAdminMessage::ShowMessage(['TYPE' => $notice[1] ? 'ERROR' : 'OK', 'MESSAGE' => $h($notice[0]), 'HTML' => false]);
 }
 ?>
+<details <?= $installed ? '' : 'open' ?>>
+    <summary>Проверка отправлений и журнал · <?= $installed ? 'агент зарегистрирован' : 'подключите агент' ?></summary>
+    <form method="post" action="<?=$h($base)?>">
+        <?=bitrix_sessid_post()?>
+        <p>Агент проверяет статусы доставки для бизнеса и ожидающие отмены Seller. Интервал между запусками — 5 минут.</p>
+        <p>Запросы на изменение и ошибки попадают в
+            <a href="/bitrix/admin/event_log.php?lang=<?=$h(LANGUAGE_ID)?>">журнал событий Битрикса</a>.
+            Модуль — chestnov.ozondelivery. Тела запросов и ответов не записываются.</p>
+        <label><input type="checkbox" name="log_reads" value="Y" <?= Option::get(Audit::MODULE, 'log_reads', 'N') === 'Y' ? 'checked' : '' ?>>
+            Записывать также успешные запросы чтения (включая загрузку карты)</label>
+        <p><button class="adm-btn" type="submit" name="operation" value="maintenance"><?= $installed ? 'Сохранить настройки' : 'Зарегистрировать агент и сохранить' ?></button></p>
+    </form>
+</details>
 <div class="adm-list-table-wrap">
 <table class="adm-list-table">
     <thead><tr class="adm-list-table-header">
@@ -168,7 +194,7 @@ if (is_array($notice)) {
                     echo 'Обновление при следующем запросе';
                 }
             ?></td>
-            <td class="adm-list-table-cell"><?=count($account['MAPPING'])?></td>
+            <td class="adm-list-table-cell"><?= $account['MODE'] === 'business' ? '—' : count($account['MAPPING']) ?></td>
         </tr>
     <?php endforeach; ?>
     </tbody>
@@ -218,6 +244,9 @@ if (is_array($notice)) {
         <tr><td><label for="oz-client">Client ID (UUID)</label></td><td><input id="oz-client" type="text" name="client_id" required maxlength="36" size="42" value="<?=$h($record['CLIENT_ID'] ?? '')?>"></td></tr>
         <tr><td><label for="oz-secret">Client Secret</label></td><td><input id="oz-secret" type="password" name="client_secret" autocomplete="new-password" size="42" <?=$id ? '' : 'required'?>>
             <?=$id ? 'Оставьте пустым, чтобы сохранить секрет. Ввод нового секрета сбросит токен.' : ''?></td></tr>
+        <?php if ($mode === 'business'): ?>
+            <tr><td colspan="2">Для расчёта заполните в каталоге вес товаров в граммах и габариты в миллиметрах.</td></tr>
+        <?php else: ?>
         <tr class="heading"><td colspan="2">Артикул Ozon (offer_id) для товаров и торговых предложений</td></tr>
         <?php foreach ($catalogs as $iblock => $catalog): ?>
             <tr><td><label for="oz-map-<?=$iblock?>"><?=$h($catalog['name'])?> [<?=$iblock?>]</label></td>
@@ -228,6 +257,7 @@ if (is_array($notice)) {
                     <?php endforeach; ?>
                 </select></td></tr>
         <?php endforeach; ?>
+        <?php endif; ?>
     </table>
     <button class="adm-btn-save" type="submit">Сохранить кабинет</button>
 </form>

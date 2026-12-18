@@ -48,6 +48,13 @@ final class Shipments
 
     public static function page(int $orderId, int $page): array
     {
+        global $USER;
+        if (!Access::canUse() || ($orderId && !Access::canView($orderId))) {
+            throw new RuntimeException('Нет доступа к отправлениям заказа.');
+        }
+        if (!$orderId && !$USER->IsAdmin()) {
+            return self::employeePage($page);
+        }
         $filter = $orderId > 0 ? ['=ORDER_ID' => $orderId] : [];
         $total = ShipmentRecordTable::getCount($filter);
         $pages = max(1, (int)ceil($total / self::PAGE_SIZE));
@@ -59,18 +66,59 @@ final class Shipments
         return compact('rows', 'total', 'page', 'pages');
     }
 
-    public static function bind(int $orderId, int $shipmentId, int $accountId, array $point): void
+    /** Return only visible rows. Stop at one extra result rather than reveal global totals. */
+    private static function employeePage(int $page): array
+    {
+        $page = max(1, $page);
+        $cursor = 0;
+        $skip = ($page - 1) * self::PAGE_SIZE;
+        $rows = [];
+        do {
+            $chunk = ShipmentRecordTable::getList([
+                'select'=>['SHIPMENT_ID', 'ORDER_ID'], 'order'=>['SHIPMENT_ID'=>'DESC'],
+                'limit'=>250, 'filter'=>$cursor ? ['<SHIPMENT_ID'=>$cursor] : [],
+            ])->fetchAll();
+            $allowed = array_flip(Access::visibleOrderIds(array_column($chunk, 'ORDER_ID')));
+            foreach ($chunk as $entry) {
+                $cursor = (int)$entry['SHIPMENT_ID'];
+                if (!isset($allowed[$entry['ORDER_ID']])) {
+                    continue;
+                }
+                if ($skip > 0) {
+                    --$skip;
+                    continue;
+                }
+                $rows[$cursor] = (int)$entry['ORDER_ID'];
+                if (count($rows) > self::PAGE_SIZE) {
+                    break 2;
+                }
+            }
+        } while (count($chunk) === 250);
+        $pages = $page + (int)(count($rows) > self::PAGE_SIZE);
+        $ids = $rows;
+        $rows = $ids ? ShipmentRecordTable::getList([
+            'filter'=>['@SHIPMENT_ID'=>array_keys($ids), '@ORDER_ID'=>array_values($ids)],
+            'order'=>['SHIPMENT_ID'=>'DESC'], 'limit'=>self::PAGE_SIZE,
+        ])->fetchAll() : [];
+        return compact('rows', 'page', 'pages') + ['total'=>null];
+    }
+
+    public static function bind(int $orderId, int $shipmentId, int $accountId, array $point,
+        ?int $revision = null, ?callable $saveAddress = null): void
     {
         $pointId = trim((string)($point['id'] ?? ''));
-        if (min($orderId, $shipmentId, $accountId) < 1 || $pointId === '') {
+        if (min($orderId, $shipmentId, $accountId) < 1 || ($pointId === '' && empty($point['pending']))) {
             throw new RuntimeException('Не удалось определить ПВЗ или отгрузку.');
         }
-        self::locked($shipmentId, static function (?array $row) use ($orderId, $shipmentId, $accountId, $pointId, $point) {
+        self::locked($shipmentId, static function (?array $row) use ($orderId, $shipmentId, $accountId, $pointId, $point, $revision, $saveAddress) {
             if ($row && (int)$row['ORDER_ID'] !== $orderId) {
                 throw new RuntimeException('Отгрузка относится к другому заказу.');
             }
             // A tracking number save also triggers sale events. Never move a submitted order.
-            if ($row && $row['STATE'] !== 'READY') {
+            if ($revision !== null && ((int)($row['REVISION'] ?? 0) !== $revision || ($row && $row['STATE'] !== 'READY'))) {
+                throw new RuntimeException('Отгрузка уже изменилась. Проверьте её перед выбором ПВЗ.');
+            }
+            if ($row && ($row['STATE'] !== 'READY' || $pointId === '')) {
                 return;
             }
             $fields = [
@@ -78,21 +126,52 @@ final class Shipments
                 'ADDRESS' => (string)($point['address'] ?? ''), 'NAME' => (string)($point['name'] ?? ''),
                 'PHONE' => (string)($point['phone'] ?? ''), 'ETA' => (string)($point['eta'] ?? ''),
             ];
-            if ($row) {
-                if (!array_diff_assoc($fields, $row)) {
-                    return;
-                }
-                $result = ShipmentRecordTable::update($shipmentId, $fields + ['REVISION' => (int)$row['REVISION'] + 1]);
-            } else {
-                $result = ShipmentRecordTable::add($fields + [
-                    'SHIPMENT_ID' => $shipmentId, 'ORDER_ID' => $orderId, 'REVISION' => 1,
-                    'STATE' => 'READY', 'OZON_NUMBER' => '', 'POSTINGS' => '', 'MODE' => '',
-                ]);
+            if ($saveAddress) {
+                $db = Application::getConnection();
+                $db->startTransaction();
             }
-            if (!$result->isSuccess()) {
-                throw new RuntimeException('Не удалось записать ПВЗ для отгрузки.');
+            try {
+                if ($saveAddress) {
+                    $saveAddress();
+                }
+                if ($row) {
+                    $result = ShipmentRecordTable::update($shipmentId, $fields + ['REVISION' => (int)$row['REVISION'] + 1]);
+                } else {
+                    $result = ShipmentRecordTable::add($fields + [
+                        'SHIPMENT_ID' => $shipmentId, 'ORDER_ID' => $orderId, 'REVISION' => 1,
+                        'STATE' => 'READY', 'OZON_NUMBER' => '', 'POSTINGS' => '', 'MODE' => '',
+                    ]);
+                }
+                if (!$result->isSuccess()) {
+                    throw new RuntimeException('Не удалось записать ПВЗ для отгрузки.');
+                }
+                if ($saveAddress) {
+                    $db->commitTransaction();
+                }
+            } catch (\Throwable $e) {
+                if ($saveAddress) {
+                    $db->rollbackTransaction();
+                }
+                throw $e;
             }
         });
+    }
+
+    public static function recover(array $row, string $state, array $values): array
+    {
+        $db = Application::getConnection();
+        $key = 'ch_ozon_recover_' . (int)$row['ACCOUNT_ID'];
+        if (!$db->lock($key, 3)) {
+            throw new RuntimeException('Идёт привязка другого заказа. Повторите позже.');
+        }
+        try {
+            if (ShipmentRecordTable::getCount(['=ACCOUNT_ID'=>(int)$row['ACCOUNT_ID'], '=OZON_NUMBER'=>$values['OZON_NUMBER']])) {
+                throw new RuntimeException('Этот заказ Ozon уже привязан к отгрузке.');
+            }
+            return self::change($row, $state, $values);
+        } finally {
+            $db->unlock($key);
+        }
     }
 
     /** Atomically claim this revision before HTTP. Never hold a database lock during an API call. */

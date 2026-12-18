@@ -22,6 +22,18 @@ function card(edit) {
     );
 }
 
+function newCard() {
+    const url = routePath + '?lang=ru&new_order=Y&from_order=Y';
+    return html(
+        '<form method="post" id="search"><input name="search" value="Покупатель"></form>' +
+        '<nav>' + link(url, 'Выбрать ПВЗ Ozon') + '</nav>' +
+        '<form id="order-card" method="post"><input type="hidden" name="sessid" value="outer-session">' +
+        '<select name="SHIPMENT[1][DELIVERY_ID]"><option value="123">Ozon</option></select>' +
+        '<textarea name="COMMENTS">Черновик</textarea><button type="submit">Сохранить заказ</button></form>' +
+        '<form method="post" id="other" action="/bitrix/admin/other.php"><input name="ORDER_PROP_12"></form>'
+    );
+}
+
 function action(operation, caption, confirm = false) {
     return '<form method="post" action="' + detail.replaceAll('&', '&amp;') + '">' +
         '<input type="hidden" name="sessid" value="test-session">' +
@@ -49,12 +61,15 @@ async function run(browser) {
     page.on('pageerror', err => errors.push(err.message));
     const edit = '/bitrix/admin/sale_order_edit.php';
     const view = '/bitrix/admin/sale_order_view.php';
+    const create = '/bitrix/admin/sale_order_create.php';
     const reply = (route, body) => route.fulfill({status: 200, contentType: 'text/html; charset=utf-8', body});
     let releaseCreate;
     const gate = new Promise(resolve => { releaseCreate = resolve; });
     const createForm = action('create', 'Передать в Ozon', true);
     const standalone = routePath + '?lang=ru';
-    let usePhp = false;
+    let usePhp = false, finishWrite, writing;
+    const draftPosts = [];
+    const writes = action('pick_save', 'Сохранить ПВЗ') + action('recover', 'Привязать номер');
 
     await context.route('**/*', async route => {
         const req = route.request();
@@ -64,6 +79,7 @@ async function run(browser) {
             assert.equal(url.origin, origin);
             if (req.isNavigationRequest()) {
                 assert.equal(req.method(), 'GET', 'Форма карточки не должна отправляться');
+                if (url.pathname === create || (url.pathname === edit && !Number(get('ID')))) return reply(route, newCard());
                 if ([view, edit].includes(url.pathname)) {
                     assert.equal(get('ID'), '8');
                     return reply(route, card(url.pathname === edit));
@@ -75,11 +91,21 @@ async function run(browser) {
             }
             assert.equal(url.pathname, routePath);
             assert.equal(get('popup'), 'Y');
-            assert.equal(get('order_id'), '8');
+            const draft = get('new_order') === 'Y';
+            assert.equal(draft ? get('order_id') || '0' : get('order_id'), draft ? '0' : '8');
             assert.equal(req.headers()['x-requested-with'], 'XMLHttpRequest');
             if (usePhp) {
                 const query = Object.fromEntries(url.searchParams);
                 const post = req.method() === 'POST' ? await postFields(req) : {};
+                if (draft && req.method() === 'POST') {
+                    assert.equal(get('shipment_id'), '0');
+                    assert.equal(post.shipment_id, '0');
+                    assert.equal(post.sessid, 'fixture-session');
+                    assert.equal(post.service_id, '123');
+                    assert.equal(post.operation, 'pick_search');
+                    assert(!('COMMENTS' in post || 'CHESTNOV_OZON_MANUAL' in post));
+                    draftPosts.push(post.point_id);
+                }
                 const input = JSON.stringify({query, post, ids: [11, 12, 13], ajax: true, admin: true});
                 const result = spawnSync(process.env.PHP_BINARY || 'php', [path.join(__dirname, 'adminpopup.php'), '--request'],
                     {input, encoding: 'utf8', windowsHide: true});
@@ -95,7 +121,7 @@ async function run(browser) {
                     return reply(route, fragment('<p>Отгрузки заказа №8</p>' + next));
                 }
                 assert.equal(shipment, '11');
-                return reply(route, fragment(action('preview', 'Проверить отправление')));
+                return reply(route, fragment(action('preview', 'Проверить отправление') + writes));
             }
             assert.equal(req.method(), 'POST');
             assert.equal(shipment, '11');
@@ -112,6 +138,10 @@ async function run(browser) {
                 return route.fulfill({status: 200, contentType: 'application/pdf', body: '%PDF-1.4\n%%EOF'});
             }
             if (fields.operation === 'sync') return route.abort('failed');
+            if (['pick_save', 'recover'].includes(fields.operation)) {
+                await writing;
+                return reply(route, fragment('<p role="status">Готово ' + fields.operation + '</p>' + writes));
+            }
             assert.equal(fields.operation, 'create');
             assert.equal(fields.confirm, 'Y');
             if (posts.length === 2) {
@@ -204,6 +234,19 @@ async function run(browser) {
     await dialog.getByRole('button', {name: 'Загрузить текущее состояние'}).click();
     await dialog.getByRole('button', {name: 'Проверить отправление'}).waitFor();
     assert.deepEqual(posts, ['preview', 'create', 'create', 'label', 'sync'], 'После обрыва допустим только GET');
+    for (const [operation, caption] of [['pick_save', 'Сохранить ПВЗ'], ['recover', 'Привязать номер']]) {
+        writing = new Promise(resolve => { finishWrite = resolve; });
+        try {
+            await dialog.getByRole('button', {name: caption}).click();
+            assert(await dialog.getByRole('button', {name: 'Закрыть', exact: true}).isDisabled());
+            await page.keyboard.press('Escape');
+            assert(await dialog.isVisible(), 'Во время записи нельзя закрыть окно');
+        } finally {
+            finishWrite();
+        }
+        await dialog.getByText('Готово ' + operation, {exact: true}).waitFor();
+        assert.equal(posts.at(-1), operation);
+    }
     await dialog.getByRole('button', {name: 'Закрыть', exact: true}).click();
     await dialog.waitFor({state: 'hidden'});
     await page.getByText(/Данные Ozon обновлены/).waitFor();
@@ -234,13 +277,68 @@ async function run(browser) {
     await dialog.getByRole('button', {name: 'Закрыть', exact: true}).click();
     assert.equal(page.url(), origin + viewUrl);
 
+    // Создание заказа. Шаблон поиска и кнопка выбора настоящие, ответы Ozon имитирует PHP-тест.
+    const pick = page.getByRole('link', {name: 'Выбрать ПВЗ Ozon'});
+    const manual = page.locator('#order-card [name="CHESTNOV_OZON_MANUAL"]');
+    const note = page.locator('#ch-oz-new-point');
+    async function findPoint() {
+        await pick.click();
+        await dialog.getByText(/При сохранении модуль проверит/).waitFor();
+        await dialog.locator('[name="service_id"]').selectOption('123');
+        await dialog.locator('[name="point_id"]').fill('42');
+        await dialog.getByRole('button', {name: 'Найти пункты'}).click();
+        await dialog.getByRole('button', {name: 'Выбрать', exact: true}).waitFor();
+    }
+    const choose = dialog.getByRole('button', {name: 'Выбрать', exact: true});
+    for (const path of [create + '?lang=ru', edit + '?lang=ru']) {
+        await visit(path);
+        await comment.fill('Новый заказ без сохранения');
+        await findPoint();
+        assert.equal(await manual.count(), 0, 'Один поиск не должен менять заказ');
+        await choose.click();
+        await dialog.waitFor({state: 'detached'});
+        assert.equal(await manual.inputValue(), '123:42');
+        assert.equal(await manual.getAttribute('type'), 'hidden');
+        assert.equal(await page.locator('[name=CHESTNOV_OZON_MANUAL]').count(), 1);
+        assert.equal(await page.evaluate(() => new FormData(document.getElementById('order-card')).get('CHESTNOV_OZON_MANUAL')), '123:42');
+        assert((await note.textContent()).includes('Address-42 <sample>'));
+        assert((await note.textContent()).includes('при сохранении заказа'));
+        assert.equal(await note.locator('sample').count(), 0);
+        assert.equal(await comment.inputValue(), 'Новый заказ без сохранения');
+        assert.equal(await page.locator('#search input').inputValue(), 'Покупатель');
+        assert.equal(await page.locator('#order-card [name=sessid]').inputValue(), 'outer-session');
+        assert.equal(page.url(), origin + path);
+        await findPoint();
+        await choose.evaluate(button => {
+            button.dataset.ozonChoice = '123:43';
+            button.dataset.address = 'Другой адрес';
+        });
+        await choose.click();
+        await dialog.waitFor({state: 'detached'});
+        assert.equal(await manual.count(), 1);
+        assert.equal(await manual.inputValue(), '123:43');
+        assert((await note.textContent()).includes('Другой адрес'));
+        await note.getByRole('button', {name: 'Сбросить выбор ПВЗ'}).click();
+        assert.equal(await manual.count(), 0);
+        assert.equal(await note.count(), 0);
+    }
+    // Если есть две возможные целевые формы, оставляем обе как есть.
+    await page.locator('#search').evaluate(form => { form.querySelector('input').name = 'ORDER_PROP_1'; });
+    await findPoint();
+    await choose.click();
+    await dialog.getByText(/Не удалось привязать ПВЗ/).waitFor();
+    assert.equal(await page.locator('[name=CHESTNOV_OZON_MANUAL]').count(), 0);
+    await page.keyboard.press('Escape');
+    await dialog.waitFor({state: 'detached'});
+    assert.deepEqual(draftPosts, Array(5).fill('42'));
+
     // В отдельном разделе обычная ссылка сохраняет штатную навигацию страницы.
     await visit(standalone);
     await page.getByRole('link', {name: 'Открыть вне карточки'}).click();
     await page.getByRole('heading', {name: 'Отгрузка 11'}).waitFor();
     assert.equal(await dialog.count(), 0);
     assert.deepEqual(errors, []);
-    console.log('OK: просмотр и редактирование, пагинация, подтверждение, защита от дубля, номер Ozon, PDF, обрыв связи, закрытие, отдельный раздел.');
+    console.log('OK: новый заказ, поиск, выбор, замена и сброс ПВЗ, сохранение, привязка номера, просмотр, редактирование, пагинация, защита от дубля, PDF, обрыв связи и отдельный раздел.');
 }
 
 (async () => {

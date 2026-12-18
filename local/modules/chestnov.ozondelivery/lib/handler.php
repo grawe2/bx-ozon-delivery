@@ -30,7 +30,9 @@ class Handler extends Base
             'TITLE' => 'Доставка до ПВЗ',
             'ITEMS' => [
                 'ACCOUNT_ID' => ['TYPE'=>'ENUM', 'NAME'=>'Кабинет Ozon', 'OPTIONS'=>$choices, 'REQUIRED'=>'Y', 'DEFAULT'=>'0'],
-                'PRICE' => ['TYPE'=>'NUMBER', 'NAME'=>'Стоимость для покупателя, ₽', 'MIN'=>0, 'STEP'=>'0.01', 'DEFAULT'=>0],
+                'TARIFF' => ['TYPE'=>'ENUM', 'NAME'=>'Тариф после выбора ПВЗ',
+                    'OPTIONS'=>['fixed'=>'Фиксированный', 'ozon'=>'По расчёту Ozon (только для бизнеса)'], 'DEFAULT'=>'fixed'],
+                'PRICE' => ['TYPE'=>'NUMBER', 'NAME'=>'Стоимость до выбора ПВЗ или фиксированный тариф, ₽', 'MIN'=>0, 'STEP'=>'0.01', 'DEFAULT'=>0],
                 'YANDEX_KEY' => ['TYPE'=>'STRING', 'NAME'=>'Ключ JavaScript API Яндекс Карт 2.1 для карты и поиска города', 'DEFAULT'=>''],
             ],
         ]];
@@ -46,12 +48,23 @@ class Handler extends Base
             if ($account < 1 || !is_numeric($price) || (float)$price < 0 || $this->getCurrency() !== 'RUB') {
                 throw new \DomainException('Проверьте кабинет и тариф Ozon в рублях.');
             }
-            $result->setDeliveryPrice(round((float)$price, 2));
+            $dynamic = ($config['TARIFF'] ?? '') === 'ozon';
+            if ($dynamic && !Delivery::business($account)) {
+                throw new \DomainException('Для Ozon Seller выберите фиксированный тариф.');
+            }
+            $price = round((float)$price, 2);
             if (!(defined('ADMIN_SECTION') && ADMIN_SECTION === true)
                 && !$shipment->getCollection()->getOrder()->getId()) {
-                $marker = Checkout::capture($shipment, (int)$this->getId(), $account, (string)($config['YANDEX_KEY'] ?? ''));
+                $marker = Checkout::capture($shipment, (int)$this->getId(), $account, (string)($config['YANDEX_KEY'] ?? ''), $dynamic);
                 $result->setDescription($marker);
+                if ($dynamic) {
+                    $price = Checkout::selectedPrice($shipment, (int)$this->getId()) ?? $price;
+                }
+            } elseif ($dynamic && $shipment->getId() && $shipment->getField('BASE_PRICE_DELIVERY') !== null) {
+                // Do not replace an agreed tariff when a saved order is recalculated.
+                $price = (float)$shipment->getField('BASE_PRICE_DELIVERY');
             }
+            $result->setDeliveryPrice($price);
         } catch (\Throwable $e) {
             $result->addError(new Error($e instanceof \DomainException
                 ? $e->getMessage() : 'Сейчас доставка в ПВЗ Ozon недоступна.'));

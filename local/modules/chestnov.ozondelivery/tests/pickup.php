@@ -172,6 +172,16 @@ namespace Bitrix\Sale\Location {
     }
 }
 
+namespace Bitrix\Catalog {
+    final class ProductTable
+    {
+        public static function getList(array $params): \PickupRows
+        {
+            return new \PickupRows([['ID'=>101, 'WEIGHT'=>200, 'WIDTH'=>20, 'HEIGHT'=>10, 'LENGTH'=>150]]);
+        }
+    }
+}
+
 namespace Bitrix\Iblock {
     final class ElementTable
     {
@@ -241,7 +251,8 @@ namespace Bitrix\Sale {
         public function getBasketItem(): self { return $this; }
         public function getQuantity(): int { return $this->quantity; }
         public function getProductId(): int { return 101; }
-        public function getField(string $name): string { return 'Коронка'; }
+        public float $basePrice = 0;
+        public function getField(string $name): mixed { return $name === 'BASE_PRICE_DELIVERY' ? $this->basePrice : 'Коронка'; }
         public function getPrice(): float { return $this->price; }
         public function getCurrency(): string { return 'RUB'; }
     }
@@ -259,10 +270,19 @@ namespace Chestnov\OzonDelivery {
 
     final class Accounts
     {
+        public static bool $business = false;
         public static function get(int $id): array
         {
             if ($id !== 7) throw new \LogicException('Неверный кабинет продавца');
-            return ['MODE' => 'seller', 'MAPPING' => [51 => 'XML_ID']];
+            return self::$business ? ['MODE'=>'business','METHOD_ID'=>912] : ['MODE' => 'seller', 'MAPPING' => [51 => 'XML_ID']];
+        }
+    }
+
+    final class BusinessPoints
+    {
+        public static function info(int $account, array $ids): array
+        {
+            return [['id'=>'42', 'name'=>'ПВЗ 42', 'address'=>'Площадь 1', 'hours'=>'10–20']];
         }
     }
 
@@ -274,6 +294,11 @@ namespace Chestnov\OzonDelivery {
             same($account, 7);
             self::$calls[] = [$endpoint, $params];
             return match ($endpoint) {
+                '/v1/delivery/check-client' => ['can_be_delivered'=>true],
+                '/v1/order/checkout' => ['results'=>[['request_id'=>1, 'posting'=>[
+                    'estimated_delivery_days'=>2, 'estimated_delivery_cost'=>['currency_code'=>'RUB','amount'=>'236.91'],
+                    'estimated_insurance_cost'=>['currency_code'=>'RUB','amount'=>'7.50'],
+                ]]]],
                 '/v1/delivery/check' => ['is_possible' => false],
                 '/v1/delivery/map' => ['clusters' => [[
                     'coordinate' => ['lat' => 56.9, 'long' => 60.7], 'map_point_ids' => ['42'],
@@ -296,7 +321,7 @@ namespace Chestnov\OzonDelivery {
         }
     }
 
-    foreach (['phone', 'delivery', 'cargo', 'points', 'shipments', 'checkout', 'handler'] as $name) {
+    foreach (['phone', 'delivery', 'business', 'cargo', 'points', 'shipments', 'checkout', 'handler'] as $name) {
         require __DIR__ . '/../lib/' . $name . '.php';
     }
 
@@ -395,7 +420,8 @@ namespace Chestnov\OzonDelivery {
     $picked = request('select', ['account' => '99', 'address' => 'Подмена', 'items' => [['quantity' => 4]]]);
     same($picked['point'], [
         'id' => '42', 'address' => 'Екатеринбург, дом 15', 'name' => 'ПВЗ 42',
-        'phone' => '79995552323', 'eta' => 'до 08.01.2030', 'emailRequired' => true,
+        'phone' => '79995552323', 'hours' => '', 'description' => '',
+        'eta' => 'до 08.01.2030', 'emailRequired' => true,
     ]);
     $last = end(Api::$calls);
     same($last[0], '/v2/delivery/checkout');
@@ -404,6 +430,11 @@ namespace Chestnov\OzonDelivery {
     $handler->calculate($shipment);
     same(request('restore'), $picked);
     $savedSession = $_SESSION;
+    request('clear', ['point'=>'43']);
+    same(request('restore'), $picked);
+    request('clear');
+    same(request('restore'), ['point'=>null]);
+    $_SESSION = $savedSession;
     $_SESSION['chestnov.ozondelivery.checkout']['s1'][123]['expires'] = time() - 3;
     same(request('restore'), ['point' => null]);
     Context::$post = ['CHESTNOV_OZON_POINT' => '42'];
@@ -471,5 +502,39 @@ namespace Chestnov\OzonDelivery {
     same($handler->calculate($shipment)->description, '');
     same(Shipments::find(901), $link);
     blocked('restore');
+    $_SESSION = [];
+    $connection['MAIN']['TARIFF'] = 'ozon';
+    Manager::$row['CONFIG'] = $connection;
+    $auto = new Handler($connection);
+    $order = new Order();
+    $shipment = new Shipment($order);
+    $event = new Event(['ENTITY'=>$order,'IS_NEW'=>true]);
+    same(count($auto->calculate($shipment)->errors), 1);
+    Accounts::$business = true;
+    same($auto->calculate($shipment)->price, 125.45);
+    request('check');
+    same(request('select')['point']['costText'], '236,91 ₽');
+    same($auto->calculate($shipment)->price, 236.91);
+    Context::$post = ['CHESTNOV_OZON_POINT'=>'42','price'=>'0'];
+    $shipment->basePrice = 125.45;
+    refused($event);
+    $shipment->basePrice = 236.91;
+    same(Checkout::beforeSave($event), null);
+    request('clear');
+    same($auto->calculate($shipment)->price, 125.45);
+    refused($event);
+    request('select');
+    $shipment->quantity = 4;
+    same($auto->calculate($shipment)->price, 125.45);
+    refused($event);
+    $shipment->quantity = 2;
+    same($auto->calculate($shipment)->price, 236.91);
+    same(Checkout::beforeSave($event), null);
+    request('clear');
+    $shipment->quantity = 4;
+    $auto->calculate($shipment);
+    $shipment->quantity = 2;
+    same($auto->calculate($shipment)->price, 125.45);
+    same(request('restore'), ['point'=>null]);
     echo "OK: расчёт ПВЗ, запросы, сессия, подмена, свойства заказа, сохранение, привязка к отгрузке.\n";
 }
