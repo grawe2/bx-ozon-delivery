@@ -154,30 +154,38 @@
         return loading;
     }
 
-    // При сбое геокодера оставляем координаты Битрикса или ручной поиск.
-    function geocodeCity(api, city, signal) {
-        if (!city || typeof api?.geocode !== 'function' || signal.aborted) return Promise.resolve(null);
+    // null — совпадений нет, undefined — геокодер недоступен или запрос отменён.
+    function geocode(api, query, signal, delay) {
+        if (!query || typeof api?.geocode !== 'function' || signal.aborted) return Promise.resolve();
         return new Promise(resolve => {
-            const finish = xy => {
+            const finish = place => {
                 clearTimeout(timeout);
                 signal.removeEventListener('abort', cancel);
-                resolve(xy);
+                resolve(place);
             };
-            const cancel = () => finish(null);
-            const timeout = setTimeout(cancel, 3500);
+            const cancel = () => finish();
+            const timeout = setTimeout(cancel, delay);
             signal.addEventListener('abort', cancel, {once: true});
-            Promise.resolve().then(() => api.geocode(city, {results: 1})).then(response => {
-                const xy = response?.geoObjects?.get(0)?.geometry?.getCoordinates();
-                finish(Array.isArray(xy) ? coords(xy[0], xy[1]) : null);
+            Promise.resolve().then(() => api.geocode(query, {results: 1})).then(response => {
+                finish(response?.geoObjects?.get(0) ?? null);
             }).catch(cancel);
         });
     }
 
+    function position(place) {
+        const xy = place?.geometry?.getCoordinates?.();
+        return Array.isArray(xy) ? coords(xy[0], xy[1]) : null;
+    }
+
+    // Область просмотра остаётся только в памяти этой формы. Изменение корзины
+    // или тарифа не сбрасывает её, а другой населённый пункт получает свой центр.
+    const views = new WeakMap();
     function chooser(state) {
+        const courier = state.cfg.kind === 'courier';
         const dialog = element('dialog', 'dialog');
-        dialog.setAttribute('aria-label', 'Выбор пункта выдачи Ozon');
+        dialog.setAttribute('aria-label', courier ? 'Адрес курьера Ozon' : 'Выбор пункта выдачи Ozon');
         const head = element('div', 'head');
-        head.append(element('strong', 'title', 'Пункты выдачи Ozon'), button('Закрыть', close, 'link'));
+        head.append(element('strong', 'title', courier ? 'Курьер Ozon' : 'Пункты выдачи Ozon'), button('Закрыть', close, 'link'));
         const layout = element('div', 'layout');
         const canvas = element('div', 'map');
         const panel = element('div', 'panel');
@@ -201,7 +209,12 @@
         state.close = close;
         let map, api, timer, pending, radius = 8, ids = [], selecting = false;
         const results = new Map();
-        let center = coords(state.cfg.lat, state.cfg.lon);
+        const {site, location, city, lat, lon} = state.cfg;
+        const cityKey = JSON.stringify([site, location, city, location || city ? null : coords(lat, lon)]);
+        const previous = views.get(state.form);
+        const view = previous?.cityKey === cityKey ? previous : null;
+        let center = view?.center || coords(lat, lon);
+        let manualCity = false;
         const alive = () => !life.signal.aborted && forms.get(state.form) === state;
 
         function close() {
@@ -209,6 +222,14 @@
             life.abort();
             pending?.abort();
             clearTimeout(timer);
+            if (!courier && map && center) {
+                const xy = map.getCenter();
+                const position = coords(xy?.[0], xy?.[1]);
+                const zoom = map.getZoom();
+                if (position && Number.isFinite(zoom)) {
+                    views.set(state.form, {cityKey, center: position, zoom, manualCity});
+                }
+            }
             map?.destroy();
             state.close = null;
             if (dialog.open && dialog.close) dialog.close();
@@ -269,6 +290,110 @@
             return pending.signal;
         }
 
+        function courierForm() {
+            const unavailable = 'Яндекс Карты недоступны. Попробуйте ещё раз позже или выберите другую доставку.';
+            if (!api?.geocode || !api.Map || !api.Placemark) return notice(unavailable, true);
+            list.remove();
+            actions.remove();
+            const form = element('form', 'courier');
+            const locality = city?.split(',').pop().trim() || '';
+            const fields = {};
+            function field(name, title, max) {
+                const label = element('label', 'label', title);
+                const input = element('input', 'input');
+                input.name = name;
+                input.required = name !== 'apartment';
+                input.maxLength = max;
+                input.value = state.point?.courier?.[name] || '';
+                fields[name] = input;
+                label.append(input);
+                form.append(label);
+            }
+            field('city', 'Город или посёлок', 160);
+            if (locality) {
+                fields.city.value = locality;
+                fields.city.readOnly = true;
+                fields.city.title = 'Чтобы сменить город, измените местоположение в заказе.';
+            }
+            field('street', 'Улица', 200);
+            field('house_number', 'Дом и корпус', 50);
+            field('apartment', 'Квартира или офис, если есть', 50);
+            const preview = element('div', 'preview');
+            const submit = element('button', 'button', 'Показать дом на карте');
+            submit.type = 'submit';
+            form.append(preview, submit);
+            panel.append(form);
+            let verified = null;
+            function resetHouse() {
+                pending?.abort();
+                verified = null;
+                map?.destroy();
+                map = null;
+                canvas.hidden = true;
+                preview.replaceChildren();
+                submit.textContent = 'Показать дом на карте';
+                submit.disabled = false;
+                notice('Укажите адрес до дома и проверьте точку на карте.');
+            }
+            resetHouse();
+            form.addEventListener('input', resetHouse);
+            form.addEventListener('submit', async event => {
+                event.preventDefault();
+                if (!alive() || submit.disabled || selecting) return;
+                const address = Object.fromEntries(Object.entries(fields).map(([name, input]) => [name, input.value.trim()]));
+                if (!address.city || !address.street || !address.house_number) return notice('Укажите город, улицу и дом.', true);
+                const key = JSON.stringify(address);
+                if (verified && verified.key !== key) resetHouse();
+                const signal = startRequest();
+                submit.disabled = true;
+                try {
+                    if (!verified) {
+                        // Квартиру и телефон не передаём геокодеру. Центр города для курьера не подходит.
+                        const area = locality ? city : address.city;
+                        const region = /^Россия(,|$)/i.test(area) ? area : 'Россия, ' + area;
+                        notice('Ищем дом на Яндекс Картах…');
+                        const place = await geocode(api, [region, address.street, address.house_number].join(', '), signal, 8000);
+                        if (!alive() || signal.aborted) return;
+                        if (place === undefined) return notice(unavailable, true);
+                        const meta = place?.properties?.get('metaDataProperty.GeocoderMetaData');
+                        const country = place?.getCountryCode?.() || meta?.Address?.country_code || meta?.AddressDetails?.Country?.CountryNameCode;
+                        const xy = position(place);
+                        if (!xy || meta?.kind !== 'house' || meta.precision !== 'exact' || country !== 'RU') {
+                            return notice('Не удалось точно определить дом в России. Уточните улицу, номер дома и корпус.', true);
+                        }
+                        canvas.hidden = false;
+                        map = new api.Map(canvas, {center: xy, zoom: 17, controls: ['zoomControl']}, {autoFitToViewport: 'always'});
+                        map.geoObjects.add(new api.Placemark(xy, {}, {preset: 'islands#blueDotIcon'}));
+                        const found = place.getAddressLine?.() || meta.text || [region, address.street, address.house_number].join(', ');
+                        preview.textContent = found + (address.apartment ? ', кв. / офис ' + address.apartment : '');
+                        verified = {key, latitude: String(xy[0]), longitude: String(xy[1])};
+                        submit.textContent = 'Подтвердить адрес';
+                        return notice('Проверьте адрес и метку на карте.');
+                    }
+                    selecting = true;
+                    form.inert = true;
+                    notice('Проверяем доставку курьером…');
+                    const {latitude, longitude} = verified;
+                    const {point} = await request(state, 'courier', {...address, latitude, longitude}, signal);
+                    if (!alive() || signal.aborted) return;
+                    if (!point?.address || point.kind !== 'courier' || !/^courier-[a-f0-9]{16}$/.test(point.id)) {
+                        throw new Error('Служба доставки не подтвердила адрес.');
+                    }
+                    close();
+                    setPoint(state, point, true);
+                } catch (e) {
+                    if (!alive() || signal.aborted) return;
+                    if (!selecting) resetHouse();
+                    notice(selecting ? e.message : unavailable, true);
+                } finally {
+                    if (alive() && !signal.aborted) {
+                        form.inert = false;
+                        submit.disabled = selecting = false;
+                    }
+                }
+            });
+        }
+
         // Ручной поиск меняет область просмотра, но не код местоположения заказа.
         function cityPicker() {
             const controls = element('div', 'actions');
@@ -294,6 +419,7 @@
             function resetSearch() {
                 if (selecting) return;
                 center = null;
+                views.delete(state.form);
                 clearTimeout(timer);
                 pending?.abort();
                 results.clear();
@@ -351,7 +477,10 @@
                 }
             }
 
-            resetSearch();
+            if (center) {
+                controls.hidden = true;
+                change.hidden = false;
+            } else resetSearch();
             return choose;
         }
 
@@ -453,21 +582,26 @@
                 if (state.emailRequired && !property(state.form, state.cfg.emailId)?.value) {
                     panel.prepend(element('div', 'hint', 'После выбора пункта заполните электронную почту в заказе. Она нужна для получения заказа без аккаунта Ozon.'));
                 }
-                notice('Загружаем пункты выдачи…');
+                if (courier && !state.cfg.key?.trim()) {
+                    return notice('Проверка адреса курьера не настроена. Выберите другую доставку или обратитесь в магазин.', true);
+                }
+                notice(courier ? 'Загружаем карту…' : 'Загружаем пункты выдачи…');
                 api = await maps(state.cfg.key).catch(() => null);
                 if (!alive()) return;
-                if (api && state.cfg.city) {
+                if (courier) return courierForm();
+                if (!view && api && state.cfg.city) {
                     notice('Ищем город на Яндекс Картах…');
-                    const xy = await geocodeCity(api, state.cfg.city, life.signal);
+                    const xy = position(await geocode(api, state.cfg.city, life.signal, 3500));
                     if (!alive()) return;
                     if (xy) center = xy;
                 }
-                const choose = center ? null : cityPicker();
+                manualCity = !center || !!view?.manualCity;
+                const choose = manualCity ? cityPicker() : null;
                 try {
                     if (api) {
                         canvas.hidden = false;
                         map = new api.Map(canvas, {
-                            center: center || [61, 90], zoom: center ? 12 : 3,
+                            center: center || [61, 90], zoom: view?.zoom ?? (center ? 12 : 3),
                             controls: choose ? ['zoomControl', 'searchControl'] : ['zoomControl']
                         }, {autoFitToViewport: 'always'});
                         if (choose) {
@@ -546,6 +680,7 @@
 
     function sync(state, notify = false) {
         const {form, cfg, point, tel} = state;
+        const courier = cfg.kind === 'courier';
         let hidden = form.querySelector('input[name="' + fieldName + '"]');
         if (!hidden) {
             hidden = element('input');
@@ -559,14 +694,16 @@
             if (!widget) continue;
             if (widget.input.value !== tel) widget.input.value = tel;
             if (widget.point !== point || widget.message !== state.message) {
-                widget.summary.replaceChildren(point ? pointCard(point) : state.message || 'Пункт выдачи не выбран');
+                const empty = courier ? 'Адрес курьера не подтверждён' : 'Пункт выдачи не выбран';
+                widget.summary.replaceChildren(point ? pointCard(point) : state.message || empty);
                 widget.point = point;
                 widget.message = state.message;
             }
             widget.clear.hidden = !point;
             widget.open.disabled = !!state.clearing;
             widget.hint.hidden = !state.emailRequired || !!property(form, cfg.emailId)?.value;
-            const label = point ? 'Изменить пункт выдачи' : 'Выбрать пункт выдачи';
+            const label = courier ? (point ? 'Изменить адрес' : 'Указать адрес курьера')
+                : (point ? 'Изменить пункт выдачи' : 'Выбрать пункт выдачи');
             if (widget.open.textContent !== label) widget.open.textContent = label;
         }
         if (!point) return;
@@ -592,6 +729,7 @@
 
     function setPoint(state, point, notify) {
         if (!point?.id || !point.address) return;
+        if ((state.cfg.kind === 'courier') !== (point.kind === 'courier')) return;
         if (!phone(state.tel) && phone(point.phone)) state.tel = maskPhone('+' + phone(point.phone));
         if (typeof point.emailRequired === 'boolean') state.emailRequired = point.emailRequired;
         state.message = '';
@@ -617,14 +755,14 @@
         reset(state);
         state.emailRequired = false;
         state.clearing = true;
-        state.message = 'Сбрасываем выбранный пункт…';
+        state.message = 'Сбрасываем выбор…';
         sync(state);
         try {
             await request(state, 'clear', {point: point.id});
             state.message = '';
             if (point.costText && forms.get(state.form) === state) recalculate(state);
         } catch {
-            state.message = 'Не удалось сбросить пункт на сервере. Выберите ПВЗ заново.';
+            state.message = 'Не удалось сбросить выбор на сервере. Укажите адрес доставки заново.';
         } finally {
             state.clearing = false;
             if (forms.get(state.form) === state) sync(state);
@@ -642,6 +780,27 @@
             if (state.point) return clearPoint(state);
         }
         sync(state);
+    }
+
+    // Стандартное поле получает цифры сразу. Событие change откладываем до завершения
+    // ввода, чтобы пересчёт Битрикса не заменил виджет под курсором после каждой цифры.
+    function mirrorPhone(state, type) {
+        const contact = property(state.form, state.cfg.phoneId);
+        if (!contact || state.mirroring || forms.get(state.form) !== state) return;
+        if (type === 'input') {
+            if (contact.value === state.tel) return;
+            contact.value = state.tel;
+            state.pendingContact = contact;
+        } else {
+            if (state.pendingContact !== contact) return;
+            state.pendingContact = null;
+        }
+        state.mirroring = true;
+        try {
+            contact.dispatchEvent(new Event(type, {bubbles: true}));
+        } finally {
+            state.mirroring = false;
+        }
     }
 
     function mount(node, state) {
@@ -675,13 +834,16 @@
             // После удаления последних цифр в поле может остаться один код страны.
             const fullNumber = state.tel === '+7' && event.data && phone(maskPhone(event.data));
             changePhone(state, maskPhone(fullNumber ? event.data : input.value, input));
+            mirrorPhone(state, 'input');
         });
+        input.addEventListener('change', () => mirrorPhone(state, 'change'));
         input.addEventListener('keydown', event => {
             if (event.key === 'Enter') { event.preventDefault(); open.click(); }
         });
         const clear = button('Сбросить выбор', () => clearPoint(state), 'link');
         widgets.set(node, {state, input, summary, open, hint, clear, point: false});
         node.replaceChildren(label, summary, hint, open, clear);
+        if (state.cfg.kind === 'courier') node.prepend(element('strong', 'title', 'Курьер Ozon'));
     }
 
     // Битрикс и Аспро заменяют блоки формы при пересчёте и могут выводить два описания.
@@ -713,7 +875,7 @@
             }
             const cfg = active[0]?.dataset;
             const location = cfg && (cfg.location || property(form, cfg.locationId)?.value || '');
-            const id = cfg && [cfg.delivery, cfg.site, cfg.revision, location, cfg.city, cfg.lat, cfg.lon, cfg.phoneId, cfg.addressId, cfg.emailId].join('|');
+            const id = cfg && [cfg.delivery, cfg.site, cfg.kind, cfg.key, cfg.revision, location, cfg.city, cfg.lat, cfg.lon, cfg.phoneId, cfg.addressId, cfg.emailId].join('|');
             if (state && state.id !== id) {
                 reset(state);
                 forms.delete(form);
@@ -744,11 +906,14 @@
         new MutationObserver(records => {
             if (records.some(r => r.type === 'attributes' ? r.target.matches(marker) : !r.target.closest?.('.coz-dialog,' + marker))) queue();
         }).observe(document.body, {
-            subtree: true, childList: true, attributeFilter: ['data-revision', 'data-location', 'data-city', 'data-delivery', 'data-lat', 'data-lon']
+            subtree: true, childList: true, attributeFilter: ['data-revision', 'data-location', 'data-city', 'data-delivery', 'data-lat', 'data-lon', 'data-kind', 'data-key']
         });
         function updatePhone(event) {
             for (const state of forms.values()) {
-                if (event.target === property(state.form, state.cfg.phoneId)) changePhone(state, maskPhone(event.target.value));
+                if (!state.mirroring && event.target === property(state.form, state.cfg.phoneId)) {
+                    state.pendingContact = null;
+                    changePhone(state, maskPhone(event.target.value));
+                }
             }
         }
         document.addEventListener('change', event => {

@@ -26,7 +26,10 @@ namespace Bitrix\Main\Config {
     final class Option
     {
         public static string $cursor = '0';
-        public static function get(string $module, string $key, string $default): string { return self::$cursor; }
+        public static function get(string $module, string $key, string $default): string
+        {
+            return $key === 'status_cursor' ? self::$cursor : $default;
+        }
         public static function set(string $module, string $key, string $value): void { self::$cursor = $value; }
     }
 }
@@ -95,6 +98,18 @@ namespace Chestnov\OzonDelivery {
         public static function get(int $id): array { return ['MODE' => $id === 1 ? 'seller' : 'business']; }
     }
 
+    final class SellerTracking
+    {
+        public static array $replies = [];
+        public static array $calls = [];
+        public static function read(array $row): array
+        {
+            $number = $row['OZON_NUMBER'];
+            self::$calls[] = [$number, json_decode($row['POSTINGS'], true)];
+            return self::$replies[$number] ?? throw new \RuntimeException('private-seller-message');
+        }
+    }
+
     final class Api
     {
         public static array $calls = [];
@@ -115,7 +130,7 @@ namespace Chestnov\OzonDelivery {
             $postings = [];
             foreach (array_reverse($data['posting_numbers']) as $number) {
                 $id = (int)substr($number, 1);
-                $status = self::$status[$id] ?? 'on_way';
+                $status = self::$status[$number] ?? self::$status[$id] ?? 'on_way';
                 if ($status === 'missing') {
                     continue;
                 }
@@ -131,6 +146,8 @@ namespace Chestnov\OzonDelivery {
     }
 
     require __DIR__ . '/../lib/orders.php';
+    require __DIR__ . '/../lib/statusmap.php';
+    require __DIR__ . '/../lib/tracking.php';
     require __DIR__ . '/../lib/statussync.php';
 
     function check(bool $ok, string $message): void
@@ -147,7 +164,6 @@ namespace Chestnov\OzonDelivery {
             'OZON_NUMBER' => 'O' . $shipment, 'POSTINGS' => json_encode(['P' . $shipment]),
         ];
     }
-    seed(1, 1, 'CREATED');
     seed(2, 1, 'CANCELLED');
     seed(3, 2, 'DELIVERED');
     seed(4, 2, 'UNCERTAIN');
@@ -165,7 +181,7 @@ namespace Chestnov\OzonDelivery {
     check(Api::$calls === [
         [2, '/v1/posting/info', ['posting_numbers' => ['P5', 'P7']]],
         [3, '/v1/posting/info', ['posting_numbers' => ['P6', 'P8']]],
-    ], 'One call per account, no unsupported Seller order checks or terminal requests');
+    ], 'One call per account, no terminal requests');
     check(DataManager::$db[5]['STATE'] === 'APPROVED' && DataManager::$db[7]['REVISION'] === 1,
         'Matches postings by number and leaves unchanged rows untouched');
     check(StatusSync::run(4)['updated'] === 3 && Option::$cursor === '0', 'End of page wraps round');
@@ -179,6 +195,61 @@ namespace Chestnov\OzonDelivery {
     $result = StatusSync::run();
     check($result['updated'] === 2 && $result['errors'] === 2 && DataManager::$db[5]['STATE'] === 'CANCELLING',
         'Incomplete response and concurrent manager changes are isolated');
+
+    DataManager::$db = Api::$calls = [];
+    seed(1, 1, 'CREATED');
+    seed(2, 1, 'CREATED');
+    seed(3, 1, 'CREATED');
+    seed(4, 1, 'CREATED');
+    seed(5, 1, 'CANCELLING');
+    SellerTracking::$replies = [
+        'O1' => ['status' => 'delivering', 'postings' => ['P1', 'P1B'],
+            'details' => ['P1' => 'delivering', 'P1B' => 'delivering'],
+            'substatuses' => ['P1' => 'posting_in_pickup_point', 'P1B' => 'posting_in_pickup_point']],
+        'O3' => ['status' => 'partially_delivered', 'postings' => ['P3', 'P3B'],
+            'details' => ['P3' => 'delivered', 'P3B' => 'cancelled']],
+        'O4' => ['status' => 'cancelled', 'postings' => ['P4'], 'details' => ['P4' => 'cancelled']],
+    ];
+    check(StatusSync::run() === ['checked' => 5, 'updated' => 4, 'errors' => 1, 'busy' => false],
+        'Seller lookup failure does not stall other orders or cancellation checks');
+    check(Api::$calls === [[1, '/v1/order/cancel/status', ['order_number' => 'O5']]]
+        && SellerTracking::$calls === [['O1',['P1']], ['O2',['P2']], ['O3',['P3']], ['O4',['P4']]],
+        'Seller shipment polling and pending cancellation checks are separate');
+    $seller = DataManager::$db[1];
+    check($seller['STATE'] === 'CREATED' && $seller['REMOTE_STATUS'] === 'delivering'
+        && Tracking::data($seller) === ['numbers' => ['P1','P1B'], 'details' => SellerTracking::$replies['O1']['details'],
+            'substatuses' => SellerTracking::$replies['O1']['substatuses'], 'pending' => []],
+        'Persist full Seller details and substatuses including newly discovered postings');
+    check(DataManager::$db[2]['REVISION'] === 1 && DataManager::$db[3]['STATE'] === 'PARTIAL'
+        && DataManager::$db[4]['STATE'] === 'CANCELLED' && DataManager::$db[5]['STATE'] === 'CANCELLED',
+        'Preserve failed rows and record terminal statuses');
+    SellerTracking::$calls = [];
+    SellerTracking::$replies['O2'] = ['status'=>'delivered', 'postings'=>['P2'], 'details'=>['P2'=>'delivered']];
+    check(StatusSync::run() === ['checked' => 2, 'updated' => 1, 'errors' => 0, 'busy' => false]
+        && SellerTracking::$calls === [['O1',['P1','P1B']], ['O2',['P2']]]
+        && DataManager::$db[1] === $seller && DataManager::$db[2]['STATE'] === 'DELIVERED',
+        'Pass known IDs on the next poll, skip terminals and retry a failed lookup without revision churn');
+
+    DataManager::$db = Api::$calls = [];
+    foreach (range(1, 50) as $id) {
+        seed($id, 2, 'MULTI');
+        DataManager::$db[$id]['POSTINGS'] = json_encode([
+            'numbers' => ["P$id-A", "P$id-B", "P$id-C"],
+            'pending' => ["P$id-A" => 'approve'],
+        ]);
+    }
+    Api::$status = [1 => 'delivered', 'P2-B' => 'missing', 3 => 'canceled', 'P3-C' => 'delivered'];
+    $previous = DataManager::$db[2];
+    check(StatusSync::run(50) === ['checked' => 50, 'updated' => 49, 'errors' => 1, 'busy' => false]
+        && count(Api::$calls) === 2 && count(Api::$calls[0][2]['posting_numbers']) === 100
+        && count(Api::$calls[1][2]['posting_numbers']) === 50, 'Multi-parcel polling respects the 100-number API cap');
+    check(DataManager::$db[1]['STATE'] === 'DELIVERED' && DataManager::$db[2] === $previous
+        && DataManager::$db[3]['STATE'] === 'PARTIAL' && DataManager::$db[4]['STATE'] === 'MULTI',
+        'Aggregate complete parcels without overwriting incomplete shipment bindings');
+    $parcels = Tracking::data(DataManager::$db[34]);
+    check($parcels['pending'] === [] && $parcels['details'] === ['P34-A'=>'on_way', 'P34-B'=>'on_way', 'P34-C'=>'on_way'],
+        'A shipment spanning two API pages is reconciled as a whole');
+
     DataManager::$db = [];
     Api::$calls = Api::$status = [];
     foreach (range(1, 51) as $id) {

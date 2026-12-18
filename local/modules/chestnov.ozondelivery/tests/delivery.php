@@ -6,7 +6,7 @@ namespace Chestnov\OzonDelivery;
 if (PHP_SAPI !== 'cli' || defined('B_PROLOG_INCLUDED')) {
     exit;
 }
-foreach (['delivery', 'phone', 'business', 'cargo'] as $file) {
+foreach (['delivery', 'phone', 'business', 'cargo', 'courier'] as $file) {
     require __DIR__ . '/../lib/' . $file . '.php';
 }
 final class Accounts
@@ -55,7 +55,7 @@ $items = Cargo::assemble($rows, $codes, false);
 check(Cargo::assemble([$one,$one],$codes,false)[0]['quantity'] === 4, 'SKU grouping');
 check($items[0]['price'] === ['currency_code'=>'RUB','units'=>25,'nanos'=>700000000], 'Minor units');
 $split = ['warehouse_id'=>55, 'commissions'=>[], 'delivery_method'=>[
-    'id'=>6, 'delivery_type'=>'PICK_UP','timeslots'=>[[
+    'id'=>6, 'delivery_type'=>'PVZ','timeslots'=>[[
         'timeslot_id'=>7, 'client_date_range'=>['to'=>'2027-01-03T08:00:00Z'],
         'logistic_date_range'=>['from'=>'2027-01-01T10:00:00Z','to'=>'2027-01-02T10:00:00Z'],
     ]],
@@ -79,6 +79,23 @@ check($payload['buyer']['email'] === $recipient['email'] && $payload['recipient'
 check($payload['delivery']['pick_up']['map_point_id'] === 42, 'Point');
 check($payload['splits'][0]['delivery_method']['price'] === Cargo::money(1000)
     && $payload['splits'][1]['delivery_method']['price'] === Cargo::money(999), 'Delivery fee split');
+$address = Courier::normalize(['city'=>'Екатеринбург','street'=>'улица Примерная','house_number'=>'12',
+    'apartment'=>'34','latitude'=>56.84,'longitude'=>60.61], 'Россия, Екатеринбург');
+$id = Courier::id($address);
+denied(fn()=>Courier::normalize(['house_number'=>'']+$address));
+denied(fn()=>Courier::normalize(['coordinates'=>['longitude'=>190,'latitude'=>56]]+$address));
+denied(fn()=>Courier::normalize($address, 'Россия, Казань'));
+denied(fn()=>Delivery::checkout(1,$items,'42',$recipient['phone'],$address));
+denied(fn()=>Delivery::checkout(2,$items,$id,$recipient['phone'],$address));
+denied(fn()=>Delivery::checkout(1,$items,$id,$recipient['phone'],$address));
+foreach (Api::$responses['/v2/delivery/checkout']['splits'] as $i=>$part) {
+    Api::$responses['/v2/delivery/checkout']['splits'][$i]['delivery_method']['delivery_type'] = 'COURIER';
+}
+denied(fn()=>Delivery::checkout(1,$items,'42',$recipient['phone']));
+$home = Delivery::checkout(1,$items,$id,$recipient['phone'],$address);
+check(Api::$requests['/v2/delivery/checkout']['delivery_type'] === ['courier'=>['coordinates'=>$address['coordinates']]],'Courier quote');
+$homePayload = Delivery::createPayload(1,$items,$home,$recipient,19.99);
+check($homePayload['delivery'] === ['courier'=>$address] && $homePayload['splits'][1]['delivery_method']['delivery_type']==='COURIER','Courier payload');
 $meta = [10=>['WEIGHT'=>50,'WIDTH'=>3,'HEIGHT'=>5,'LENGTH'=>10],20=>['WEIGHT'=>20,'WIDTH'=>6,'HEIGHT'=>21,'LENGTH'=>4]];
 denied(fn()=>Cargo::assemble($rows, [], true));
 $items = Cargo::assemble($rows,$meta,true);
@@ -111,4 +128,26 @@ foreach (['', '-1', 'xx', '12.321'] as $bad) {
 denied(fn()=>Business::tariff(['cost'=>['amount'=>'5','currency_code'=>'USD']]));
 denied(fn()=>Business::tariff([]));
 denied(fn()=>Business::quote($quote['request'], ['results'=>[['request_id'=>1,'error'=>['code'=>'no_route']]]]));
-echo "OK delivery: mapping, split integrity, prices, recipient, availability, packaging and payloads\n";
+$boxed = array_map(fn($item)=>['box_limit'=>2]+$item, $items);
+$req = Business::quoteRequest(array_reverse($boxed),42,$recipient['phone'],912);
+check($req === Business::quoteRequest($boxed,42,$recipient['phone'],912),'Stable box layout');
+check(array_column($req['postings'],'request_id') === [1,2], 'Box identifiers');
+check(array_column(array_column($req['postings'],'declared_value'),'amount') === ['51.40','53.15']
+    && array_column(array_column($req['postings'],'dimensions'),'weight_g') === [100,20], 'Box amounts and weights');
+$rub = static fn(string $amount)=>['amount'=>$amount,'currency_code'=>'RUB'];
+$a = ['request_id'=>1,'posting'=>['estimated_delivery_days'=>2,'estimated_delivery_cost'=>$rub('11.99'),'estimated_insurance_cost'=>$rub('0.01')]];
+$b = ['request_id'=>2,'posting'=>['estimated_delivery_days'=>5,'estimated_delivery_cost'=>$rub('22.11'),'estimated_insurance_cost'=>$rub('0.99'),'cutoff_at'=>'2027-01-03T08:00:00Z']];
+foreach ([[$a],[$a,$a],[$b,['error'=>['code'=>'closed']]+$a]] as $bad) {
+    denied(fn()=>Business::quote($req,['results'=>$bad]));
+}
+$quote = Business::quote($req,['results'=>[$b,$a]]);
+check($quote['eta']==='5 дн.' && Business::tariff($quote)===3410 && $quote['insurance']===$rub('1.00'),'Combined ETA, tariff and insurance');
+$created = Delivery::createPayload(3,$boxed,$quote+['shipment_id'=>21],$recipient,34.10);
+check(array_column($created['postings'],'posting_external_id') === ['3-21-1','3-21-2']
+    && !isset($created['postings'][0]['cutoff_at']) && $created['postings'][1]['cutoff_at']===$b['posting']['cutoff_at']
+    && str_contains($created['postings'][0]['description'],'Коронка × 2'),'Box identity, dates and contents');
+denied(fn()=>Business::quoteRequest([['quantity'=>201]+$boxed[0]],42,$recipient['phone'],912));
+check(Business::available(2,[['id'=>'42']],$boxed) === [],'All boxes required');
+Api::$responses['/v1/delivery-point/check-availability']['results'][] = ['request_id'=>2,'delivery_point_id'=>42];
+check(Business::available(2,[['id'=>'42']],$boxed) === [['id'=>'42']],'All boxes available');
+echo "OK delivery: Seller pickup and courier, Business packaging, prices and multi-parcel payloads\n";

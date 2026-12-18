@@ -55,18 +55,149 @@ final class Accounts
         return self::metadata($row);
     }
 
+    /** List fields only. Neither rendering nor importing catalog mappings needs OAuth data. */
+    public static function page(string $query, string $sort, string $direction, int $page, bool $sellers = false): array
+    {
+        $sort = in_array($sort, ['ID', 'NAME', 'SELLER_ID', 'MODE', 'EXPIRES_AT'], true) ? $sort : 'NAME';
+        $direction = $direction === 'DESC' ? 'DESC' : 'ASC';
+        $filter = $sellers ? ['=MODE'=>'seller'] : [];
+        $query = mb_substr(trim($query), 0, 100);
+        if ($query !== '') {
+            $filter[] = ['LOGIC'=>'OR', '%NAME'=>$query, '%SELLER_ID'=>$query];
+        }
+        $limit = $sellers ? 10 : 20;
+        $total = (int)AccountTable::getCount($filter);
+        $pages = max(1, (int)ceil($total / $limit));
+        $page = max(1, min($pages, $page));
+        $rows = AccountTable::getList([
+            'select'=>['ID','NAME','SELLER_ID','MODE','EXPIRES_AT','MAPPING'], 'filter'=>$filter,
+            'order'=>[$sort=>$direction] + ['ID'=>'ASC'], 'offset'=>($page-1)*$limit, 'limit'=>$limit,
+        ]);
+        $accounts = [];
+        while ($row = $rows->fetch()) {
+            $accounts[(int)$row['ID']] = self::metadata($row);
+        }
+        return compact('accounts','page','pages','total','sort','direction','query');
+    }
+
+    public static function sellers(array $sellerIds): array
+    {
+        if (!$sellerIds) {
+            return [];
+        }
+        $rows = AccountTable::getList([
+            'select'=>['ID','NAME','SELLER_ID','MODE','MAPPING'],
+            'filter'=>['=MODE'=>'seller','@SELLER_ID'=>$sellerIds],
+        ]);
+        $result = [];
+        while ($row = $rows->fetch()) {
+            $result[$row['SELLER_ID']] = self::metadata($row);
+        }
+        return $result;
+    }
+
+    public static function mappingVersion(array $account): string
+    {
+        return hash('sha256', json_encode([(int)$account['ID'], $account['SELLER_ID'], $account['MAPPING']], JSON_THROW_ON_ERROR));
+    }
+
+    /** Validate the entire visible matrix before saving anything, including PHP input truncation. */
+    public static function saveMatrix(array $accounts, array $catalogs, mixed $values, mixed $versions, mixed $common): int
+    {
+        if (!$catalogs || !$accounts || !is_array($values) || !is_array($versions)
+            || count($values) !== count($accounts) || count($versions) !== count($accounts)
+            || !is_array($common) || array_keys($common) !== array_keys($catalogs)) {
+            throw new RuntimeException('Получены не все настройки. Проверьте список продавцов.');
+        }
+        $changes = [];
+        foreach ($accounts as $id => $account) {
+            if ($account['MODE'] !== 'seller' || !is_array($values[$id] ?? null)
+                || count($values[$id]) !== count($catalogs) || ($versions[$id] ?? null) !== self::mappingVersion($account)) {
+                throw new RuntimeException('Настройки изменились или не все данные получены. Обновите список продавцов.');
+            }
+            foreach ($catalogs as $block => $catalog) {
+                $field = $common[$block] === 'keep' ? ($values[$id][$block] ?? null) : $common[$block];
+                if ($field === 'keep') {
+                    continue;
+                }
+                if (!is_string($field) || ($field !== '' && !isset($catalog['choices'][$field]))) {
+                    throw new RuntimeException('Выберите поле артикула из соответствующего каталога.');
+                }
+                $selected = $field === '' ? null : (ctype_digit($field) ? (int)$field : $field);
+                if (($account['MAPPING'][$block] ?? null) !== $selected) {
+                    $changes[$id]['version'] = $versions[$id];
+                    $changes[$id]['fields'][$block] = $selected;
+                }
+            }
+        }
+        return self::applyMappings($changes, false);
+    }
+
+    /** Commit per account. A retry of an interrupted import skips all previous additions. */
+    public static function applyMappings(array $changes, bool $addOnly): int
+    {
+        $count = 0;
+        try {
+            foreach ($changes as $id => $change) {
+                $count += self::patchMapping($id, $change['version'], $change['fields'], $addOnly);
+            }
+        } catch (\Throwable $e) {
+            throw new RuntimeException('Изменено привязок до остановки — ' . $count
+                . '. Проверьте актуальные настройки и повторите оставшиеся изменения.', 0, $e);
+        }
+        return $count;
+    }
+
+    /** Only the selected catalog fields can change. Serialize with account edits and token refresh. */
+    private static function patchMapping(int $id, string $version, array $fields, bool $addOnly): int
+    {
+        return self::locked($id, static function () use ($id, $version, $fields, $addOnly) {
+            $row = AccountTable::getList([
+                'select'=>['ID','SELLER_ID','MAPPING'], 'filter'=>['=ID'=>$id, '=MODE'=>'seller'],
+            ])->fetch();
+            $mapping = $row ? json_decode((string)$row['MAPPING'], true) : null;
+            if (!is_array($mapping) || !hash_equals(self::mappingVersion(['MAPPING'=>$mapping] + $row), $version)) {
+                throw new RuntimeException('Настройки кабинета изменились или недоступны. Проверьте сопоставления заново.');
+            }
+            $count = 0;
+            foreach ($fields as $block => $field) {
+                if (!is_int($block) || $block < 1 || ($field !== null && !in_array($field, ['ID','CODE','XML_ID'], true)
+                    && (!is_int($field) || $field < 1))) {
+                    throw new RuntimeException('Недопустимый источник артикула.');
+                }
+                if ($addOnly && ($field === null || array_key_exists($block, $mapping))) {
+                    throw new RuntimeException('Перенос может только добавлять новые привязки.');
+                }
+                if (($mapping[$block] ?? null) === $field) {
+                    continue;
+                }
+                if ($field === null) {
+                    unset($mapping[$block]);
+                } else {
+                    $mapping[$block] = $field;
+                }
+                ++$count;
+            }
+            if ($count && !AccountTable::update($id, ['MAPPING'=>json_encode($mapping, JSON_THROW_ON_ERROR)])->isSuccess()) {
+                throw new RuntimeException('Не удалось сохранить сопоставления кабинета.');
+            }
+            return $count;
+        });
+    }
+
     private static function metadata(array $row): array
     {
         $row['ID'] = (int)$row['ID'];
-        $row['METHOD_ID'] = (int)$row['METHOD_ID'];
-        $row['EXPIRES_AT'] = (int)$row['EXPIRES_AT'];
-        $row['MAPPING'] = json_decode((string)$row['MAPPING'], true) ?: [];
+        $row['METHOD_ID'] = (int)($row['METHOD_ID'] ?? 0);
+        $row['EXPIRES_AT'] = (int)($row['EXPIRES_AT'] ?? 0);
+        $mapping = json_decode((string)$row['MAPPING'], true);
+        $row['MAPPING'] = is_array($mapping) ? $mapping : [];
         return $row;
     }
 
     /** Seller ID is immutable. Replacing the private application invalidates the tokens. */
     public static function save(int $id, string $seller, string $name, string $client, string $secret,
-        array $mapping, string $mode, int $methodId): int
+        array $mapping, string $mode, int $methodId, ?string $mappingVersion = null): int
     {
         if (!in_array($mode, ['seller', 'business'], true) || ($mode === 'business' && $methodId < 1)) {
             throw new RuntimeException('Выберите режим подключения и укажите ID метода отгрузки для доставки для бизнеса.');
@@ -82,11 +213,14 @@ final class Accounts
             'NAME' => $name, 'SELLER_ID' => $seller, 'CLIENT_ID' => $client,
             'MAPPING' => json_encode($mapping, JSON_THROW_ON_ERROR),
         ];
-        return self::locked($id, static function () use ($id, $seller, $client, $secret, $fields) {
+        return self::locked($id, static function () use ($id, $seller, $client, $secret, $fields, $mappingVersion) {
             if ($id) {
                 $row = self::get($id);
                 if ($row['SELLER_ID'] !== $seller || $row['MODE'] !== $fields['MODE']) {
                     throw new RuntimeException('Для другого режима или Seller ID создайте отдельный кабинет.');
+                }
+                if ($mappingVersion !== null && !hash_equals(self::mappingVersion($row), $mappingVersion)) {
+                    throw new RuntimeException('Сопоставления изменились. Обновите страницу перед сохранением.');
                 }
             } elseif (AccountTable::getList(['select' => ['ID'], 'filter' => ['=SELLER_ID' => $seller, '=MODE' => $fields['MODE']]])->fetch()) {
                 throw new RuntimeException('Кабинет с таким Seller ID уже существует.');
@@ -141,7 +275,7 @@ final class Accounts
         return 'https://' . $host . self::ADMIN_PATH;
     }
 
-    public static function beginAuthorization(int $id, int $userId): string
+    public static function beginAuthorization(int $id, int $userId, bool $extendedFbs = false): string
     {
         $account = self::get($id);
         if ($account['MODE'] !== 'seller') {
@@ -156,7 +290,8 @@ final class Accounts
         return 'https://seller.ozon.ru/app/appstore/oauth/authorize?' . http_build_query([
             'response_type' => 'code', 'access_type' => 'offline', 'prompt' => 'select_company',
             'state' => $state, 'client_id' => $account['CLIENT_ID'], 'redirect_uri' => $callback,
-            'scope' => 'seller-api.ozon-logistics',
+            'scope' => 'seller-api.ozon-logistics seller-api.posting-fbo '
+                . ($extendedFbs ? 'seller-api.posting-fbs' : 'seller-api.posting-fbs-read-only'),
         ], '', '&', PHP_QUERY_RFC3986);
     }
 

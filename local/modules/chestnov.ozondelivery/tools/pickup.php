@@ -26,7 +26,8 @@ try {
     }
     $input = $request->getPostList()->toArray();
     foreach ($input as $key=>$value) {
-        if (!is_string($value) || strlen($value) > ($key === 'ids' ? 4096 : 320)) {
+        $maxBytes = match ($key) { 'ids'=>4096, 'street'=>800, 'city'=>640, default=>320 };
+        if (!is_string($value) || strlen($value) > $maxBytes) {
             throw new DomainException('Проверьте параметры запроса.');
         }
     }

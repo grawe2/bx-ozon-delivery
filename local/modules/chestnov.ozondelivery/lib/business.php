@@ -3,7 +3,7 @@ declare(strict_types=1);
 
 namespace Chestnov\OzonDelivery;
 
-/** One Bitrix shipment corresponds to one physical parcel. */
+/** A Bitrix shipment is one Ozon order with 1–100 separately labelled parcels. */
 final class Business
 {
     /** Delivery only. Insurance is charged to the merchant separately. */
@@ -23,11 +23,54 @@ final class Business
         if (!$items || $point < 1 || $methodId < 1) {
             throw new \DomainException('Проверьте состав отгрузки, ПВЗ и метод отгрузки.');
         }
+        $postings = self::pack($items);
+        foreach ($postings as &$posting) {
+            $posting['shipment_method_id'] = $methodId;
+        }
+        unset($posting);
         return [
             'recipient' => ['phone_number' => '+' . Phone::normalize($phone)],
-            'postings' => [self::parcel($items) + ['shipment_method_id' => $methodId]],
+            'postings' => $postings,
             'delivery' => ['delivery_point' => ['delivery_point_id' => $point]],
         ];
+    }
+
+    private static function groups(array $items): array
+    {
+        $limit = (int)($items[0]['box_limit'] ?? 0);
+        if (!$limit) {
+            return [$items];
+        }
+        if ($limit < 1 || ceil(array_sum(array_column($items, 'quantity')) / $limit) > 100) {
+            throw new \DomainException('Для заказа требуется более 100 посылок. Разделите заказ.');
+        }
+        // Keep external IDs and packing stable after Bitrix reloads basket items in a different order.
+        usort($items, static fn($a, $b) => strcmp($a['offer_id'], $b['offer_id']));
+        $groups = [];
+        $remaining = 0;
+        foreach ($items as $item) {
+            $qty = (int)$item['quantity'];
+            while ($qty > 0) {
+                if (!$remaining) {
+                    $remaining = $limit;
+                    $groups[] = [];
+                }
+                $take = min($qty, $remaining);
+                $groups[array_key_last($groups)][] = ['quantity'=>$take] + $item;
+                $qty -= $take;
+                $remaining -= $take;
+            }
+        }
+        return $groups;
+    }
+
+    private static function pack(array $items): array
+    {
+        $boxes = [];
+        foreach (self::groups($items) as $index=>$group) {
+            $boxes[] = ['request_id'=>$index + 1] + self::parcel($group);
+        }
+        return $boxes;
     }
 
     private static function parcel(array $items): array
@@ -53,7 +96,6 @@ final class Business
             throw new \DomainException('Проверьте объявленную стоимость и размер посылки.');
         }
         return [
-            'request_id' => 1,
             'declared_value' => [
                 'amount' => sprintf('%d.%02d', intdiv($kopecks, 100), $kopecks % 100),
                 'currency_code' => 'RUB',
@@ -71,35 +113,60 @@ final class Business
         }
         $ids = array_map(static fn($v)=>Delivery::pointId((string)$v['id']), $points);
         $method = (int)Accounts::get($account)['METHOD_ID'];
+        $boxes = self::pack($items);
         $response = Api::post($account, '/v1/delivery-point/check-availability', [
-            'delivery_point_ids' => $ids, 'shipment_method_id' => $method, 'postings' => [self::parcel($items)],
+            'delivery_point_ids' => $ids, 'shipment_method_id' => $method, 'postings' => $boxes,
         ]);
         $ok = [];
         foreach ($response['results'] ?? [] as $row) {
-            if ((int)($row['request_id'] ?? 0) === 1 && empty($row['error'])) {
-                $ok[(string)($row['delivery_point_id'] ?? '')] = true;
+            $index = (int)($row['request_id'] ?? 0);
+            $id = (string)($row['delivery_point_id'] ?? '');
+            if (isset($boxes[$index-1])) {
+                $ok[$id][$index] = empty($row['error']) && !isset($ok[$id][$index]);
             }
         }
-        return array_values(array_filter($points, static fn($v)=>isset($ok[$v['id']])));
+        return array_values(array_filter($points, static fn($v)=>count(array_filter($ok[$v['id']] ?? [])) === count($boxes)));
     }
 
     public static function quote(array $request, array $response): array
     {
-        $entry = $response['results'][0] ?? [];
-        $posting = $entry['posting'] ?? [];
-        $days = filter_var($posting['estimated_delivery_days'] ?? null, FILTER_VALIDATE_INT);
-        if (count($response['results'] ?? []) !== 1 || (int)($entry['request_id'] ?? 0) !== 1
-            || !empty($entry['error']) || !$posting || $days === false || $days < 0) {
-            throw new \DomainException('Ozon не подтвердил доставку посылки. Выберите другой ПВЗ или проверьте параметры отгрузки.');
+        $byId = [];
+        $days = 0;
+        foreach ($response['results'] ?? [] as $entry) {
+            $index = (int)($entry['request_id'] ?? 0) - 1;
+            $posting = $entry['posting'] ?? [];
+            $duration = filter_var($posting['estimated_delivery_days'] ?? null, FILTER_VALIDATE_INT);
+            if (!isset($request['postings'][$index]) || isset($byId[$index]) || !empty($entry['error'])
+                || !$posting || $duration === false || $duration < 0) {
+                throw new \DomainException('Ozon не подтвердил доставку всех посылок. Проверьте адрес и параметры отгрузки.');
+            }
+            $byId[$index] = $posting;
+            $days = max($days, $duration);
+            if (!empty($posting['cutoff_at'])) {
+                $request['postings'][$index]['cutoff_at'] = $posting['cutoff_at'];
+            }
         }
-        if (!empty($posting['cutoff_at'])) {
-            $request['postings'][0]['cutoff_at'] = $posting['cutoff_at'];
+        if (!$byId || count($byId) !== count($request['postings'])) {
+            throw new \DomainException('Не получен расчёт для каждой посылки.');
         }
+        ksort($byId);
         return [
             'business' => true, 'request' => $request, 'eta' => $days ? $days . ' дн.' : 'сегодня',
-            'cost' => $posting['estimated_delivery_cost'] ?? null,
-            'insurance' => $posting['estimated_insurance_cost'] ?? null,
+            'cost' => self::sum($byId, 'estimated_delivery_cost'),
+            'insurance' => self::sum($byId, 'estimated_insurance_cost'),
         ];
+    }
+
+    private static function sum(array $postings, string $name): ?array
+    {
+        $total = 0;
+        foreach ($postings as $posting) {
+            if (!isset($posting[$name])) {
+                return null;
+            }
+            $total += self::tariff(['cost'=>$posting[$name]]);
+        }
+        return ['amount'=>sprintf('%d.%02d', intdiv($total, 100), $total % 100), 'currency_code'=>'RUB'];
     }
 
     public static function createPayload(int $orderId, array $items, array $checkout, array $buyer): array
@@ -113,9 +180,15 @@ final class Business
         $data['order_external_id'] = $external;
         $data['recipient']['full_name'] = $buyer['last_name'] . ' ' . $buyer['first_name'];
         $data['recipient']['phone_number'] = '+' . $buyer['phone'];
-        $description = implode(', ', array_filter(array_column($items, 'description')));
-        $data['postings'][0]['posting_external_id'] = $external . '-1';
-        $data['postings'][0]['description'] = mb_substr($description ?: 'Заказ ' . $orderId, 0, 100);
+        $groups = self::groups($items);
+        if (count($groups) !== count($data['postings'])) {
+            throw new \DomainException('Изменилось количество посылок. Повторите расчёт.');
+        }
+        foreach ($groups as $index=>$group) {
+            $contents = array_map(static fn($v)=>($v['description'] ?? $v['offer_id'] ?? 'Товар') . ' × ' . $v['quantity'], $group);
+            $data['postings'][$index]['posting_external_id'] = $external . '-' . ($index + 1);
+            $data['postings'][$index]['description'] = mb_substr(implode(', ', $contents), 0, 100);
+        }
         return $data;
     }
 }

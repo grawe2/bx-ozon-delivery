@@ -25,11 +25,17 @@ final class Delivery
         return !$data['is_possible'];
     }
 
-    public static function checkout(int $accountId, array $items, string $pointId, string $phone): array
+    public static function checkout(int $accountId, array $items, string $pointId, string $phone, ?array $courier = null): array
     {
         $phone = Phone::normalize($phone);
+        if ($courier !== null) {
+            $courier = Courier::normalize($courier);
+            if (self::business($accountId) || !hash_equals(Courier::id($courier), $pointId)) {
+                throw new \DomainException('Проверьте адрес и способ получения заказа.');
+            }
+        }
+        $point = $courier === null ? self::pointId($pointId) : null;
         $emailRequired = self::checkPhone($accountId, $phone);
-        $point = self::pointId($pointId);
         if (self::business($accountId)) {
             $request = Business::quoteRequest($items, $point, $phone, (int)Accounts::get($accountId)['METHOD_ID']);
             $response = Api::post($accountId, '/v1/order/checkout', $request);
@@ -37,12 +43,12 @@ final class Delivery
         }
         $request = [
             'buyer_phone'=>$phone, 'delivery_schema'=>'MIX',
-            'delivery_type'=>['pick_up'=>['map_point_id'=>$point]],
+            'delivery_type'=>$courier ? ['courier'=>['coordinates'=>$courier['coordinates']]] : ['pick_up'=>['map_point_id'=>$point]],
             'items'=>array_map(static fn($v)=>['offer_id'=>$v['offer_id'],'quantity'=>$v['quantity']],$items),
         ];
         $response = Api::post($accountId,'/v2/delivery/checkout',$request);
         $splits = $response['splits'] ?? [];
-        self::validate($items,$splits);
+        self::validate($items, $splits, $courier !== null);
         $dates = [];
         foreach ($splits as $split) {
             $slot = $split['delivery_method']['timeslots'][0];
@@ -51,7 +57,7 @@ final class Delivery
                 $dates[] = $when;
             }
         }
-        return ['splits'=>$splits, 'map_point_id'=>$pointId, 'email_required'=>$emailRequired,
+        return ['splits'=>$splits, 'map_point_id'=>$pointId, 'email_required'=>$emailRequired, 'courier'=>$courier,
             'eta'=>$dates ? 'до '.date('d.m.Y',max($dates)) : ''];
     }
 
@@ -63,7 +69,7 @@ final class Delivery
         return (int)$id;
     }
 
-    public static function validate(array $items, array $splits): void
+    public static function validate(array $items, array $splits, bool $courier = false): void
     {
         $remaining = array_column($items, 'quantity', 'offer_id');
         if (!$splits || !$remaining || count($remaining) !== count($items)) {
@@ -75,7 +81,7 @@ final class Delivery
                 $reason = $entry['unavailable_reason'] ?? 'UNSPECIFIED';
                 if ($reason !== 'UNSPECIFIED') {
                     throw new \DomainException($reason === 'OUT_OF_STOCK'
-                        ? 'Товар закончился на складе Ozon.' : 'В этот пункт нельзя доставить все товары.');
+                        ? 'Товар закончился на складе Ozon.' : 'По выбранному адресу нельзя доставить все товары.');
                 }
             }
             if ((array_key_exists('commissions',$split) && $split['commissions'] === null)
@@ -84,8 +90,8 @@ final class Delivery
                 || empty($method['timeslots'][0]['logistic_date_range']['to'])) {
                 throw new \DomainException('Ozon не вернул доступный интервал доставки.');
             }
-            if (in_array($method['delivery_type'] ?? '', ['COURIER','UNSPECIFIED'], true)) {
-                throw new \DomainException('Ozon не подтвердил выдачу в выбранном ПВЗ.');
+            if (!in_array($method['delivery_type'] ?? '', $courier ? ['COURIER'] : ['PVZ', 'POSTAMAT'], true)) {
+                throw new \DomainException('Ozon не подтвердил выбранный способ доставки.');
             }
             foreach ($split['items'] as $row) {
                 $id = (string)($row['offer_id'] ?? '');
@@ -118,7 +124,8 @@ final class Delivery
             $buyer['email'] = $recipient['email'];
         }
         $splits = $checkout['splits'] ?? [];
-        self::validate($items,$splits);
+        $courier = $checkout['courier'] ?? null;
+        self::validate($items, $splits, $courier !== null);
         $prices = array_column($items,'price','offer_id');
         $fee = (int)round($deliveryPrice * 100);
         $parts = [];
@@ -128,7 +135,7 @@ final class Delivery
             $part = [
                 'delivery_method'=>[
                     'delivery_method_id'=>$method['id'],
-                    'delivery_type'=>$method['delivery_type'] ?? 'PICK_UP',
+                    'delivery_type'=>$method['delivery_type'],
                     'logistic_date_range'=>$slot['logistic_date_range'],
                     'timeslot_id'=>$slot['timeslot_id'],
                     'price'=>Cargo::money(intdiv($fee,count($splits)) + (int)($index < $fee % count($splits))),
@@ -145,7 +152,8 @@ final class Delivery
             $parts[] = $part;
         }
         return [
-            'buyer'=>$buyer, 'delivery'=>['pick_up'=>['map_point_id'=>self::pointId($checkout['map_point_id'])]],
+            'buyer'=>$buyer, 'delivery'=>$courier ? ['courier'=>Courier::normalize($courier)]
+                : ['pick_up'=>['map_point_id'=>self::pointId($checkout['map_point_id'])]],
             'delivery_schema'=>'MIX',
             'recipient'=>['recipient_first_name'=>$buyer['first_name'],'recipient_last_name'=>$buyer['last_name'],'recipient_phone'=>$phone],
             'splits'=>$parts,

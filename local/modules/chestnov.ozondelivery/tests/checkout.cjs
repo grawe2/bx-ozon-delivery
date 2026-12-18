@@ -65,6 +65,21 @@ async function run(browser) {
                 assert(JSON.parse(body.ids).length <= 20);
                 json.points = JSON.parse(body.ids).map(point);
                 break;
+            case 'courier': {
+                if (reject) {
+                    json = {ok: false, error: 'Курьер не доставляет по этому адресу'};
+                    break;
+                }
+                const {city, street, house_number, apartment, latitude, longitude, phone} = body;
+                saved = {
+                    id: 'courier-1234567890abcdef', kind: 'courier', name: 'Курьер Ozon', phone,
+                    address: [city, street, house_number, apartment].filter(Boolean).join(', '),
+                    courier: {city, street, house_number, apartment, coordinates: {latitude, longitude}},
+                    eta: 'до 15.03', emailRequired: true
+                };
+                json.point = saved;
+                break;
+            }
             case 'select':
                 if (reject) json = {ok: false, error: 'Доставка недоступна'};
                 else {
@@ -78,7 +93,7 @@ async function run(browser) {
         await route.fulfill({json});
     });
 
-    async function init(withCenter = true, cityName = '') {
+    async function init(withCenter = true, cityName = '', courierKey = null) {
         await page.goto('https://checkout.invalid/');
         if (cityName) {
             await page.locator('.chestnov-ozon').evaluateAll((nodes, name) => {
@@ -91,8 +106,18 @@ async function run(browser) {
                 node.dataset.lon = '';
             }));
         }
+        if (courierKey !== null) {
+            await page.locator('.chestnov-ozon').evaluateAll((nodes, key) => nodes.forEach(node => {
+                Object.assign(node.dataset, {kind: 'courier', key});
+            }), courierKey);
+        }
         await page.evaluate(() => {
             window.recalculations = [];
+            window.contactEvents = [];
+            const contact = document.querySelector('[name=ORDER_PROP_1]');
+            for (const type of ['input', 'change']) {
+                contact.addEventListener(type, () => window.contactEvents.push([type, contact.value]));
+            }
             window.BX = {
                 bitrix_sessid: () => 'test', addCustomEvent() {},
                 Sale: {OrderAjaxComponent: {sendRequest() {
@@ -109,13 +134,22 @@ async function run(browser) {
     const phone = page.locator('section input[type=tel]'), open = page.locator('section .coz-button');
     const clear = page.locator('section .coz-link');
     const address = page.locator('[name=ORDER_PROP_2]');
+    const contact = page.locator('[name=ORDER_PROP_1]');
     const hidden = page.locator('[name=CHESTNOV_OZON_POINT]');
     const formatted = '+7 (999) 555-23-23';
-    await phone.pressSequentially('89995552323');
+    await phone.pressSequentially('8999');
+    assert.equal(await contact.inputValue(), '+7 (999');
+    await phone.pressSequentially('5552323');
     assert.equal(await phone.inputValue(), formatted);
+    assert.equal(await contact.inputValue(), formatted);
+    assert(await phone.evaluate(input => document.activeElement === input));
+    assert.deepEqual(await page.evaluate(() => window.contactEvents.map(([type]) => type)), Array(11).fill('input'));
     assert.equal(await page.locator('aside input[type=tel]').inputValue(), formatted);
     await phone.press('Backspace');
+    assert.equal(await contact.inputValue(), '+7 (999) 555-23-2');
     await open.click();
+    assert.deepEqual(await page.evaluate(() => window.contactEvents.filter(([type]) => type === 'change')),
+        [['change', '+7 (999) 555-23-2']]);
     assert(!calls.some(x => x.action === 'check'), 'Неполный номер не отправляется даже с 10 цифрами вместе с +7');
     await phone.press('3');
     assert.equal(await phone.inputValue(), formatted);
@@ -141,6 +175,7 @@ async function run(browser) {
     await phone.fill('+7');
     await phone.press('Backspace');
     assert.equal(await phone.inputValue(), '');
+    assert.equal(await contact.inputValue(), '');
     await phone.fill('799955523234');
     await open.click();
     assert(!calls.some(x => x.action === 'check'), 'Лишние цифры не отбрасываются');
@@ -208,6 +243,7 @@ async function run(browser) {
     await page.locator('[name=ORDER_PROP_1]').fill('+79995552324');
     assert.equal(await hidden.inputValue(), '');
     assert.equal(await phone.inputValue(), '+7 (999) 555-23-24');
+    assert.equal(await contact.inputValue(), '+79995552324', 'Не меняем формат ввода в основном поле заказа');
     assert.equal(await address.inputValue(), 'Дом');
     assert(await address.isEditable());
     await page.locator('section .coz-status').filter({hasText: 'не выбран'}).waitFor();
@@ -219,24 +255,28 @@ async function run(browser) {
         await page.evaluate(({mode, geocodes}) => {
             window.geocoded = [];
             window.centers = [];
+            window.zooms = [];
             window.ymaps = {
                 ready: callback => callback(),
                 Map: class {
                     constructor(target, options) {
+                        window.currentMap = this;
                         this.center = options.center;
+                        this.zoom = options.zoom;
                         window.centers.push(this.center);
+                        window.zooms.push(this.zoom);
                         this.geoObjects = {removeAll() {}, add() { target.textContent = 'Метка'; }};
                         this.events = {add(name, cb) {
                             if (name === 'click') target.onclick = () => cb({get: () => [55.75, 37.6]});
                         }};
                     }
-                    setCenter(xy) { window.recentered = this.center = xy; }
+                    setCenter(xy, zoom) { window.recentered = this.center = xy; this.zoom = zoom; }
                     getCenter() { return this.center; }
                     getBounds() {
                         const [lat, lon] = this.center;
                         return [[lat - 0.1, lon - 0.1], [lat + 0.1, lon + 0.1]];
                     }
-                    getZoom() { return 12; }
+                    getZoom() { return this.zoom; }
                     destroy() { window.destroyed = true; }
                 },
                 Placemark: class { constructor() { this.events = {add() {}}; } }
@@ -308,6 +348,11 @@ async function run(browser) {
     assert.deepEqual(await page.evaluate(() => window.recentered), [55.75, 37.6]);
     await page.keyboard.press('Escape');
     await page.locator('dialog').waitFor({state: 'detached'});
+    await open.click();
+    await page.locator('.coz-map').filter({hasText: 'Метка'}).waitFor();
+    await page.getByText('Сменить область поиска').click();
+    assert(await city.isVisible(), 'Сохранённая область не блокирует смену города вручную');
+    await closeDialog();
 
     // Проверяем координаты фактического запроса ПВЗ, а не только вызов геокодера.
     async function openWithGeocoder(mode, withCenter) {
@@ -327,7 +372,26 @@ async function run(browser) {
     assert.deepEqual(await page.evaluate(() => window.geocoded), [msk]);
     assert.deepEqual(await page.evaluate(() => window.centers), [expectedCenter]);
     assert(!await city.isVisible());
+    // Уходим от исходного центра, меняем масштаб и закрываем до дебаунса карты.
+    expectedCenter = [55.7965, 37.47];
+    await page.evaluate(center => window.currentMap.setCenter(center, 16), expectedCenter);
     await closeDialog();
+    await open.click();
+    await pin.waitFor();
+    assert.deepEqual(await page.evaluate(() => window.geocoded), [msk]);
+    assert.deepEqual(await page.evaluate(() => window.centers.at(-1)), expectedCenter);
+    assert.deepEqual(await page.evaluate(() => window.zooms), [12, 16]);
+    assert.equal(calls.filter(c => c.action === 'map').at(-1).zoom, '16');
+    await first.locator('button').click();
+    await page.locator('dialog').waitFor({state: 'detached'});
+    assert.equal(await hidden.inputValue(), '1');
+    await open.click();
+    await pin.waitFor();
+    assert.deepEqual(await page.evaluate(() => window.centers.at(-1)), expectedCenter);
+    assert.equal(await page.evaluate(() => window.zooms.at(-1)), 16);
+    await closeDialog();
+    await clear.click();
+    await page.locator('section .coz-status').filter({hasText: 'не выбран'}).waitFor();
 
     // Битрикс обновляет адрес заказа без перезагрузки страницы.
     expectedCenter = geocodes[ekb];
@@ -345,6 +409,7 @@ async function run(browser) {
     await pin.waitFor();
     assert.deepEqual(await page.evaluate(() => window.geocoded), [msk, ekb]);
     assert.deepEqual(await page.evaluate(() => window.centers.at(-1)), expectedCenter);
+    assert.equal(await page.evaluate(() => window.zooms.at(-1)), 12, 'В новом городе стандартное приближение');
     assert.equal(calls.filter(c => c.action === 'map').at(-1).location, 'EKB');
     await closeDialog();
 
@@ -418,12 +483,110 @@ async function run(browser) {
     await phone.press('2');
     await page.locator('section .coz-status').filter({hasText: 'не выбран'}).waitFor();
     assert.equal(await phone.inputValue(), '+7 (999) 555-23-22');
+    assert.equal(await contact.inputValue(), '+7 (999) 555-23-22');
+    assert(await phone.evaluate(input => document.activeElement === input));
     assert.equal(await hidden.inputValue(), '');
     assert(await address.isEditable());
     assert.equal(saved, null);
     assert.deepEqual(await page.evaluate(() => window.recalculations), [['', 'Дом']]);
+
+    // У курьера проверяем именно координаты дома, а не города или сдвинутой вручную карты.
+    const courierStart = calls.length;
+    await init(true, msk, '');
+    await mockMap();
+    await phone.fill('89995552323');
+    await open.click();
+    await page.getByText(/Проверка адреса курьера не настроена/).waitFor();
+    await closeDialog();
+    await init(true, msk, 'mock-key');
+    await mockMap();
+    await page.evaluate(() => {
+        window.ymaps.geocode = async query => {
+            window.geocoded.push(query);
+            if (window.mode === 'error') throw new Error('test');
+            if (window.mode === 'pending') await new Promise(resolve => { window.finishHouse = resolve; });
+            const meta = {
+                kind: window.mode === 'city' ? 'locality' : 'house',
+                precision: window.mode === 'nearby' ? 'near' : 'exact',
+                Address: {country_code: window.mode === 'abroad' ? 'KZ' : 'RU'},
+                text: 'Москва, Тестовая улица, дом 15'
+            };
+            const house = {
+                geometry: {getCoordinates: () => [55.733, 37.612]},
+                properties: {get: name => name === 'metaDataProperty.GeocoderMetaData' ? meta : undefined}
+            };
+            return {geoObjects: {get: () => window.mode === 'empty' ? undefined : house}};
+        };
+        window.ymaps.Placemark = class { constructor(xy) { window.housePin = xy; } };
+    });
+    await phone.fill('89995552323');
+    assert.equal(await open.textContent(), 'Указать адрес курьера');
+    await open.click();
+    const courier = page.locator('dialog .coz-courier');
+    const street = courier.locator('[name=street]'), house = courier.locator('[name=house_number]');
+    const apartment = courier.locator('[name=apartment]');
+    const lookup = courier.getByRole('button', {name: 'Показать дом на карте'});
+    const approve = courier.getByRole('button', {name: 'Подтвердить адрес'});
+    assert.equal(await courier.locator('[name=city]').inputValue(), 'Москва');
+    assert(!await courier.locator('[name=city]').isEditable());
+    assert.equal(await courier.locator('input').count(), 4);
+    await street.fill('Тестовая улица');
+    await house.fill('15');
+    await apartment.fill('418');
+    for (const mode of ['error', 'city', 'nearby', 'abroad', 'empty']) {
+        await page.evaluate(value => { window.mode = value; }, mode);
+        await lookup.click();
+        await page.locator('dialog .coz-error').filter({hasText: mode === 'error' ? /Яндекс Карты недоступны/ : /точно определить дом/}).waitFor();
+        assert(!await approve.isVisible());
+    }
+    await page.evaluate(() => { window.mode = 'pending'; });
+    await lookup.click();
+    await page.waitForFunction(() => typeof window.finishHouse === 'function');
+    await apartment.fill('');
+    await page.evaluate(() => { window.finishHouse(); window.mode = 'exact'; });
+    assert(!await approve.isVisible(), 'Устаревший ответ не должен подтверждать адрес');
+    await lookup.click();
+    await approve.waitFor();
+    assert.deepEqual(await page.evaluate(() => window.housePin), [55.733, 37.612]);
+    assert((await page.evaluate(() => window.geocoded)).every(q => q === 'Россия, Москва, Тестовая улица, 15'));
+    assert(!calls.some(c => c.action === 'courier'), 'Требуется подтверждение адреса покупателем');
+    await apartment.fill('418');
+    assert(!await approve.isVisible());
+    await lookup.click();
+    await approve.waitFor();
+    await page.evaluate(() => window.currentMap.setCenter([55.72, 37.68], 12));
+    reject = true;
+    await approve.click();
+    await page.getByText('Курьер не доставляет по этому адресу').waitFor();
+    assert.equal(await hidden.inputValue(), '');
+    reject = false;
+    await approve.click();
+    await page.locator('dialog').waitFor({state: 'detached'});
+    assert.equal(await hidden.inputValue(), 'courier-1234567890abcdef');
+    assert.equal(await address.inputValue(), 'Москва, Тестовая улица, 15, 418');
+    assert(!await address.isEditable());
+    assert.equal(await open.textContent(), 'Изменить адрес');
+    assert.deepEqual(calls.at(-1), {
+        action: 'courier', delivery: '123', site: 's1', location: 'MSK', sessid: 'test', phone: '79995552323',
+        city: 'Москва', street: 'Тестовая улица', house_number: '15', apartment: '418', latitude: '55.733', longitude: '37.612'
+    });
+    await init(true, msk, 'mock-key');
+    await mockMap('success');
+    await page.locator('section .coz-status').filter({hasText: 'Тестовая улица'}).waitFor();
+    assert.equal(await hidden.inputValue(), 'courier-1234567890abcdef');
+    await open.click();
+    assert.equal(await street.inputValue(), 'Тестовая улица');
+    assert.equal(await house.inputValue(), '15');
+    assert.equal(await apartment.inputValue(), '418');
+    await closeDialog();
+    await clear.click();
+    await page.locator('section .coz-status').filter({hasText: 'не подтверждён'}).waitFor();
+    assert.equal(await hidden.inputValue(), '');
+    assert.equal(await address.inputValue(), 'Дом');
+    assert(await address.isEditable());
+    assert(calls.slice(courierStart).every(call => ['check','courier','restore','clear'].includes(call.action)));
     assert.deepEqual(errors, []);
-    console.log('OK: карточки ПВЗ, карта, проверка, выбор, маска телефона, адрес, тариф, сброс, AJAX, сессия, корзина, Яндекс, смена города и резервный поиск.');
+    console.log('OK: карточки ПВЗ, карта и масштаб, телефон, адрес, тариф, сброс, AJAX, сессия, корзина, Яндекс, смена города, резервный поиск и курьер.');
 }
 
 (async () => {

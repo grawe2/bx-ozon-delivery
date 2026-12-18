@@ -171,7 +171,9 @@
                     if (!dialog.open) return;
                     const download = el('a');
                     download.href = URL.createObjectURL(file);
-                    download.download = 'ozon-' + body.get('shipment_id') + '.pdf';
+                    const number = body.get('posting');
+                    const suffix = number ? '-' + number.replace(/[^a-zA-Z0-9._-]/g, '_') : '';
+                    download.download = 'ozon-' + body.get('shipment_id') + suffix + '.pdf';
                     dialog.append(download);
                     download.click();
                     download.remove();

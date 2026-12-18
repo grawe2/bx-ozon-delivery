@@ -134,6 +134,10 @@ namespace Bitrix\Sale\Delivery\Services {
         public static string $active = 'Y';
         public static function getById(int $id): array|false
         {
+            if ($id === 124) {
+                return ['ID'=>124, 'NAME'=>'Курьер', 'ACTIVE'=>'Y', 'CLASS_NAME'=>'\Chestnov\OzonDelivery\Handler',
+                    'CONFIG'=>['MAIN'=>['ACCOUNT_ID'=>8, 'KIND'=>'courier']]];
+            }
             if ($id !== 123) return false;
             return ['ID'=>123, 'NAME'=>'Ozon', 'ACTIVE'=>self::$active, 'CLASS_NAME'=>'\Chestnov\OzonDelivery\Handler',
                 'CONFIG'=>['MAIN'=>['ACCOUNT_ID'=>7]]];
@@ -146,7 +150,18 @@ namespace Bitrix\Sale\Delivery\Services {
             $service = Manager::getById(123);
             $filter = $params['filter'];
             check($filter['=ACTIVE'] === 'Y' && in_array($service['CLASS_NAME'], $filter['@CLASS_NAME'], true), 'Службы');
-            return new \Rows([$service]);
+            return new \Rows([$service, Manager::getById(124)]);
+        }
+    }
+}
+
+namespace Bitrix\Sale\Location {
+    final class LocationTable
+    {
+        public static function getPathToNodeByCode(string $code, array $params): \Rows
+        {
+            check($code === 'MSK', 'Неизвестный город');
+            return new \Rows([['DEPTH_LEVEL'=>1, 'PLACE_NAME'=>'Москва', 'PLACE_TYPE'=>'CITY']]);
         }
     }
 }
@@ -194,6 +209,7 @@ namespace Bitrix\Sale {
         private static array $saved = [];
         public Shipments $shipments;
         public Property $address;
+        public string $location = '';
         public bool $canSave = true;
         public int $id = 0;
         public function __construct(public string $site = 's1')
@@ -224,7 +240,7 @@ namespace Bitrix\Sale {
         public function getPhone(): Property { return new Property('8 (000) 000-00-00'); }
         public function getAddress(): Property { return $this->address; }
         public function getUserEmail(): Property { return new Property('test@example.invalid'); }
-        public function getDeliveryLocation(): Property { return new Property(''); }
+        public function getDeliveryLocation(): Property { return new Property($this->location); }
         public function getItemByOrderPropertyCode(string $code): ?Property
         {
             return in_array($code, ['FIRST_NAME','LAST_NAME'], true) ? new Property('Тест') : null;
@@ -250,6 +266,7 @@ namespace Chestnov\OzonDelivery {
     {
         public static function get(int $id): array
         {
+            if ($id === 8) return ['MODE'=>'seller', 'SELLER_ID'=>'124'];
             check($id === 7, 'Неверный кабинет');
             return ['MODE'=>'business', 'METHOD_ID'=>9, 'SELLER_ID'=>'123'];
         }
@@ -258,7 +275,7 @@ namespace Chestnov\OzonDelivery {
     {
         public static function fromShipment(Shipment $shipment, int $account): array
         {
-            return [['quantity'=>$shipment->quantity, 'price'=>['units'=>100, 'nanos'=>0],
+            return [['offer_id'=>'test-item', 'quantity'=>$shipment->quantity, 'price'=>['units'=>100, 'nanos'=>0],
                 'dimensions'=>['length_mm'=>30,'width_mm'=>20,'height_mm'=>10,'weight_g'=>200]]];
         }
     }
@@ -278,6 +295,23 @@ namespace Chestnov\OzonDelivery {
         public static int $calls = 0;
         public static function post(int $account, string $path, array $data, ?string $uuid = null): array
         {
+            if ($account === 8) {
+                check(!\Bitrix\Main\Application::$locks, 'Проверка курьера под блокировкой');
+                ++self::$calls;
+                if ($path === '/v1/delivery/check') {
+                    check($data === ['client_phone'=>'70000000000'], 'Проверка получателя курьера');
+                    return ['is_possible'=>true];
+                }
+                check($path === '/v2/delivery/checkout', 'Запрос Seller');
+                check($data['delivery_type'] === ['courier'=>['coordinates'=>['latitude'=>55.751, 'longitude'=>37.612]]],
+                    'В расчёт переданы лишние сведения или неверные координаты');
+                return ['splits'=>[['items'=>$data['items'], 'delivery_method'=>[
+                    'id'=>18, 'delivery_type'=>'COURIER', 'timeslots'=>[['timeslot_id'=>7,
+                        'logistic_date_range'=>['from'=>'2027-01-01T10:00:00Z', 'to'=>'2027-01-01T12:00:00Z'],
+                        'client_date_range'=>['to'=>'2027-01-03T11:00:00Z'],
+                    ]],
+                ]]]];
+            }
             check($account === 7 && !\Bitrix\Main\Application::$locks, 'Запрос под блокировкой или чужой кабинет');
             ++self::$calls;
             switch ($path) {
@@ -292,6 +326,10 @@ namespace Chestnov\OzonDelivery {
                     self::$writes[] = $data;
                     throw new \RuntimeException('Имитация обрыва связи');
                 case '/v1/posting/info':
+                    if (array_is_list(self::$posting)) {
+                        check($data === ['posting_numbers'=>['post-C','post-B']], 'Номера обеих посылок');
+                        return ['postings'=>self::$posting];
+                    }
                     check($data === ['posting_numbers'=>['post-A']], 'Номер отправления');
                     return ['postings'=>[self::$posting]];
                 default:
@@ -305,9 +343,9 @@ namespace {
     use Bitrix\Main\{Application, Context, Event, EventResult};
     use Bitrix\Sale\{Order, Shipment};
     use Bitrix\Sale\Delivery\Services\Manager;
-    use Chestnov\OzonDelivery\{Api, Checkout, Manage, Orders, Shipments};
+    use Chestnov\OzonDelivery\{Api, Checkout, Courier, Manage, Orders, Shipments, Tracking};
 
-    foreach (['access','audit','phone','business','delivery','checkout','manage','shipments','orders'] as $file) {
+    foreach (['access','audit','phone','business','courier','delivery','checkout','manage','shipments','tracking','statusmap','orders'] as $file) {
         require __DIR__.'/../lib/'.$file.'.php';
     }
     function createOrder(int $id, int $sid): Order
@@ -375,6 +413,50 @@ namespace {
     check($ready['REVISION'] === 2 && $ready['POINT_ID'] === '42' && $order->address->getValue() === 'Адрес 42'
         && Application::$commits === 1 && !Api::$writes, 'Смена ПВЗ');
     rejects(fn()=>Manage::choose(10, 11, 1, '42', $digest), 'изменилась');
+
+    // У курьера до сохранения заказа нет привязки. Адрес задаётся в конкретной отгрузке.
+    $courierOrder = new Order();
+    $courierOrder->location = 'MSK';
+    $courierOrder->shipments[0] = new Shipment(0, 124);
+    check(Manage::services() === [123=>'Ozon'], 'Курьер попал в выбор ПВЗ');
+    rejects(fn()=>Manage::search(0, 0, 124, '', '41'), 'службу');
+    Context::$post = ['CHESTNOV_OZON_MANUAL'=>'124:41'];
+    $courierEvent = new Event(['ENTITY'=>$courierOrder, 'IS_NEW'=>true]);
+    check(Checkout::beforeSave($courierEvent)?->type === EventResult::ERROR, 'ПВЗ привязан к курьеру');
+    Context::$post = [];
+    check(Checkout::beforeSave($courierEvent) === null, 'Создание черновика курьера');
+    $courierOrder->persist(40, 41);
+    Checkout::afterSave($courierEvent);
+    $courierDraft = Shipments::find(41);
+    check($courierDraft['POINT_ID'] === '' && Manage::courierOrder(40, 41)
+        && !Manage::courierOrder(10, 11) && !Manage::courierOrder(10, 41), 'Определение курьерской службы');
+    $destination = ['city'=>'Москва', 'street'=>'Тестовая', 'house_number'=>'15', 'apartment'=>'90',
+        'latitude'=>'55,751', 'longitude'=>'37.612'];
+    $calls = Api::$calls;
+    rejects(fn()=>Manage::choose(40, 41, 1, '42', null), 'способ доставки');
+    rejects(fn()=>Manage::choose(10, 11, 2, '', null, $destination), 'способ доставки');
+    rejects(fn()=>Manage::search(40, 41, 124, '', '41'), 'курьера');
+    rejects(fn()=>Manage::choose(40, 41, 1, '', null, ['city'=>'Другое'] + $destination), 'Город');
+    rejects(fn()=>Manage::choose(40, 41, 1, '', null, ['latitude'=>'91'] + $destination), 'расположение');
+    rejects(fn()=>Manage::choose(40, 41, 1, '', null, ['house_number'=>''] + $destination), 'номер дома');
+    check(Api::$calls === $calls, 'Некорректный адрес отправлен в Ozon');
+    $courierPreview = Manage::choose(40, 41, 1, '', null, $destination);
+    check(Shipments::find(41) === $courierDraft && $courierOrder->address->getValue() === 'Исходный адрес',
+        'Адрес записан до подтверждения');
+    $courierId = $courierPreview['id'];
+    $courierDigest = $courierPreview['digest'];
+    rejects(fn()=>Manage::choose(40, 41, 1, $courierId, $courierDigest, ['apartment'=>'91'] + $destination), 'изменился');
+    rejects(fn()=>Manage::choose(40, 41, 1, '', $courierDigest, ['apartment'=>'91'] + $destination), 'изменились');
+    Manage::choose(40, 41, 1, $courierId, $courierDigest, $destination);
+    $courierRow = Shipments::find(41);
+    check(Courier::fromRow($courierRow) === $courierPreview['courier'] && $courierRow['REVISION'] === 2
+        && $courierOrder->address->getValue() === 'Москва, Тестовая, д. 15, кв. 90', 'Адрес курьера не сохранён');
+    $newAddress = ['apartment'=>''] + $destination;
+    $change = Manage::choose(40, 41, 2, '', null, $newAddress);
+    Manage::choose(40, 41, 2, $change['id'], $change['digest'], $newAddress);
+    check(!isset(Courier::fromRow(Shipments::find(41))['apartment'])
+        && $courierOrder->address->getValue() === 'Москва, Тестовая, д. 15' && !Api::$writes, 'Смена адреса курьера');
+    check(!str_contains(end(CEventLog::$events)['DESCRIPTION'], 'Тестовая'), 'Адрес в журнале');
 
     // Ответ на создание потерян. Восстановление сверяется с тем, что реально ушло в запросе.
     $fingerprint = Orders::preview($ready)['fingerprint'];
@@ -445,5 +527,19 @@ namespace {
     Api::$posting = ['order_external_id'=>'20-21', 'posting_external_id'=>'20-21-1'] + $reply;
     rejects(fn()=>Manage::recover($second, 'A-1', 'post-A'), 'уже привязан');
     check(Shipments::find(21) === $second && !Application::$locks && count(Api::$writes) === 1, 'Дубль или блокировка');
+    $boxes = Shipments::change($second, 'UNCERTAIN', ['POSTINGS'=>'{"expected":2}']);
+    $left = ['posting_number'=>'post-B','posting_external_id'=>'20-21-1','order_external_id'=>'20-21','order_number'=>'A-2'] + $reply;
+    $right = ['posting_number'=>'post-C','posting_external_id'=>'20-21-2','status'=>'created'] + $left;
+    rejects(fn()=>Manage::recover($boxes,'A-2','post-C'), 'Ожидается 2');
+    rejects(fn()=>Manage::recover($boxes,'A-2','post-C,post-C'), 'Ожидается 2');
+    Api::$posting = [$left,['posting_external_id'=>'20-21-1']+$right];
+    rejects(fn()=>Manage::recover($boxes,'A-2','post-C, post-B'), 'не совпали');
+    check(Shipments::find(21)===$boxes,'Не привязывать посылки с повторяющимся внешним номером');
+    Api::$posting = [$left,$right];
+    Manage::recover($boxes,'A-2','post-C, post-B');
+    $after = Shipments::find(21);
+    check($after['STATE']==='MULTI' && $after['REMOTE_STATUS']==='mixed'
+        && Tracking::data($after)['numbers']===['post-B','post-C'] && Tracking::allowed($after,'post-B','label')
+        && Tracking::allowed($after,'post-C','approve') && count(Api::$writes)===1,'Восстановление обеих посылок без повторной отправки');
     echo "OK manage: выбор ПВЗ, права, черновик, проверка и смена, ревизии, восстановление без дубля.\n";
 }

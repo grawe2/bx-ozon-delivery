@@ -130,6 +130,7 @@ namespace Chestnov\OzonDelivery {
 
     final class Manage
     {
+        public static function isCourier(Shipment $s): bool { return false; }
         public static array $available = [];
         public static function candidates(int $order): array { return self::$available[$order] ?? []; }
     }
@@ -163,10 +164,11 @@ namespace Chestnov\OzonDelivery {
     final class Cargo
     {
         public static int $qty = 1;
+        public static int $limit = 0;
         public static function fromShipment(Shipment $shipment, int $account): array
         {
             return [[
-                'quantity' => self::$qty, 'offer_id' => 'ABC',
+                'quantity' => self::$qty, 'offer_id' => 'ABC', 'box_limit'=>self::$limit,
                 'price' => ['units' => '100', 'nanos' => 0],
                 'dimensions' => ['length_mm' => 200, 'width_mm' => 100, 'height_mm' => 50, 'weight_g' => 400],
             ]];
@@ -179,12 +181,13 @@ namespace Chestnov\OzonDelivery {
         public static function checkout(int $id, array $items, string $point, string $phone): array
         {
             if ($id === 2) {
-                return Business::quote(Business::quoteRequest($items, (int)$point, $phone, 71), [
-                    'results' => [['request_id' => 1, 'posting' => [
+                $request = Business::quoteRequest($items, (int)$point, $phone, 71);
+                return Business::quote($request, [
+                    'results' => array_map(static fn($box)=>['request_id' => $box['request_id'], 'posting' => [
                         'estimated_delivery_days' => 1, 'cutoff_at' => self::$cutoff,
                         'estimated_delivery_cost' => ['amount' => '125.20', 'currency_code' => 'RUB'],
                         'estimated_insurance_cost' => ['amount' => '15.40', 'currency_code' => 'RUB'],
-                    ]]],
+                    ]], array_reverse($request['postings'])),
                 ]);
             }
             return ['email_required' => true];
@@ -196,6 +199,18 @@ namespace Chestnov\OzonDelivery {
         }
     }
 
+    final class SellerTracking
+    {
+        public static function read(array $row): array
+        {
+            return ['postings'=>['S-1','S-2'], 'status'=>'delivering',
+                'details'=>['S-1'=>'delivering','S-2'=>'delivering']];
+        }
+    }
+
+    require __DIR__ . '/../lib/audit.php';
+    require __DIR__ . '/../lib/tracking.php';
+    require __DIR__ . '/../lib/statusmap.php';
     require __DIR__ . '/../lib/shipments.php';
     require __DIR__ . '/../lib/orders.php';
     require __DIR__ . '/../lib/phone.php';
@@ -303,7 +318,8 @@ namespace Chestnov\OzonDelivery {
     rejected(fn() => Orders::preview(Shipments::find(11)));
     Shipments::bind(8, 11, 2, ['id' => '100']);
     check(Shipments::find(11)['POINT_ID'] === '90', 'Cannot rebind a submitted shipment');
-    rejected(fn() => Orders::refresh(Shipments::find(11)));
+    check(Orders::refresh(Shipments::find(11)) === 'delivering', 'Seller status is available before cancellation');
+    check(Tracking::data(Shipments::find(11))['details']['S-2'] === 'delivering', 'Store all posting statuses');
     $choices = [
         ['/v1/order/cancel/check', ['cancellable' => true]],
         ['/v1/cancel-reason/list-by-order', ['reasons' => [['id' => 508, 'name' => 'Пример']]]],
@@ -400,5 +416,52 @@ namespace Chestnov\OzonDelivery {
     rejected(fn() => Orders::refresh($binding));
     rejected(fn() => Orders::cancel($binding, 0));
     check(Api::$queue === [], 'No writes for terminal shipments');
+    Cargo::$qty = 2;
+    Cargo::$limit = 1;
+    $sale->shipments[21] = new Shipment(2);
+    Shipments::bind(8,21,2,$point);
+    $row = Shipments::find(21);
+    $preview = Orders::preview($row);
+    check(count($preview['parcel']['boxes'])===2 && $preview['parcel']['cost']['amount']==='250.40','Combined quote');
+    $p1 = ['request_id'=>1,'posting_number'=>'B-3-1','posting_external_id'=>'8-21-1','order_number'=>'B-3'];
+    $p2 = ['request_id'=>2,'posting_number'=>'B-3-2','posting_external_id'=>'8-21-2','order_number'=>'B-3'];
+    Api::$queue[] = ['/v1/order/create',['order_number'=>'B-3','postings'=>[$p2,$p1]]];
+    Orders::create($row,$preview['fingerprint']);
+    $row = Shipments::find(21);
+    check($row['STATE']==='MULTI' && Tracking::data($row)['numbers']===['B-3-1','B-3-2'] && !Orders::canCancel($row),'Ordered by box ID');
+    rejected(fn()=>Orders::approve($row));
+    rejected(fn()=>Orders::cancel($row,0));
+    rejected(fn()=>Tracking::action($row,'B-3-9','approve'));
+    Api::$queue[] = $answer($p1+['status'=>'created']);
+    Api::$queue[] = ['/v1/posting/approve',[]];
+    Tracking::action($row,'B-3-1','approve');
+    $row = Shipments::find(21);
+    check(end(Api::$requests)[2]===['posting_number'=>'B-3-1'] && Tracking::allowed($row,'B-3-2','approve'),'Only first parcel approved');
+    rejected(fn()=>Tracking::action($row,'B-3-1','approve'));
+    Api::$queue[] = $answer($p1+['status'=>'ready_for_shipping']);
+    rejected(fn()=>Orders::refresh($row));
+    check(Shipments::find(21)===$row,'Incomplete response leaves state untouched');
+    Api::$queue[] = $answer($p2+['status'=>'created'],$p1+['status'=>'ready_for_shipping']);
+    Orders::refresh($row);
+    $row = Shipments::find(21);
+    check(Tracking::allowed($row,'B-3-1','label') && !Tracking::allowed($row,'B-3-2','label'),'Only first label ready');
+    Api::$queue[] = $answer($p2+['status'=>'created']);
+    Api::$queue[] = ['/v1/posting/cancel',new RuntimeException('Timeout')];
+    rejected(fn()=>Tracking::action($row,'B-3-2','cancel'));
+    $row = Shipments::find(21);
+    check(end(Api::$requests)[2]===['posting_number'=>'B-3-2'] && Tracking::allowed($row,'B-3-1','label'),'Only second parcel cancellation requested');
+    rejected(fn()=>Tracking::action($row,'B-3-2','cancel'));
+    Api::$queue[] = $answer($p1+['status'=>'delivered'],$p2+['status'=>'canceled']);
+    Orders::refresh($row);
+    $row = Shipments::find(21);
+    check($row['STATE']==='PARTIAL' && !Tracking::data($row)['pending'] && Orders::isTerminal($row) && !Api::$queue,'Partial delivery is terminal');
+    $sale->shipments[22] = new Shipment(2);
+    Shipments::bind(8,22,2,$point);
+    $row = Shipments::find(22);
+    Api::$queue[] = ['/v1/order/create',['order_number'=>'B-4','postings'=>[['request_id'=>1,'posting_number'=>'B-4-1']]]];
+    rejected(fn()=>Orders::create($row,Orders::preview($row)['fingerprint']));
+    $row = Shipments::find(22);
+    check($row['STATE']==='UNCERTAIN' && json_decode($row['POSTINGS'],true)['expected']===2,'Missing creation result blocks duplicate');
+    rejected(fn()=>Orders::preview($row));
     echo "orders OK\n";
 }

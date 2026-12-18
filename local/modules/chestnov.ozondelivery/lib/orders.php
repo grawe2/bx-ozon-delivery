@@ -22,6 +22,8 @@ final class Orders
         'CANCELLING' => 'Ожидаем подтверждения отмены',
         'CANCELLED' => 'Отмена подтверждена Ozon',
         'DELIVERED' => 'Доставлено',
+        'MULTI' => 'Несколько посылок',
+        'PARTIAL' => 'Часть доставлена, часть отменена',
     ];
 
     private const POSTING_STATUSES = [
@@ -123,7 +125,7 @@ final class Orders
             throw new RuntimeException('Создание для этой отгрузки уже запрашивали.');
         }
         if (empty($row['POINT_ID'])) {
-            throw new RuntimeException('Выберите ПВЗ Ozon для этой отгрузки.');
+            throw new RuntimeException('Укажите адрес доставки или ПВЗ Ozon для этой отгрузки.');
         }
         [$order, $shipment] = self::shipment($row);
         if ($order->isCanceled() || $shipment->getField('CANCELED') === 'Y' || $shipment->getField('DEDUCTED') === 'Y'
@@ -140,7 +142,11 @@ final class Orders
         $items = Cargo::fromShipment($shipment, $accountId);
         $recipient = self::recipient($order, $row);
         $price = (float)$shipment->getPrice();
-        $checkout = Delivery::checkout($accountId, $items, $row['POINT_ID'], $recipient['phone']);
+        $destination = str_starts_with($row['POINT_ID'], 'courier-') ? Courier::fromRow($row) : null;
+        if (($destination !== null) !== Manage::isCourier($shipment)) {
+            throw new RuntimeException('Способ доставки изменился. Проверьте адрес.');
+        }
+        $checkout = Delivery::checkout($accountId, $items, $row['POINT_ID'], $recipient['phone'], $destination);
         $checkout['map_point_id'] = $row['POINT_ID'];
         $checkout['shipment_id'] = (int)$row['SHIPMENT_ID'];
         if (!empty($checkout['email_required']) && empty($recipient['email'])) {
@@ -148,6 +154,7 @@ final class Orders
         }
         $payload = Delivery::createPayload((int)$row['ORDER_ID'], $items, $checkout, $recipient, $price);
         $parcel = $mode === 'business' ? [
+            'boxes' => $payload['postings'],
             'dimensions' => $payload['postings'][0]['dimensions'],
             'declared' => $payload['postings'][0]['declared_value'],
             'cutoff' => $payload['postings'][0]['cutoff_at'] ?? '',
@@ -185,7 +192,12 @@ final class Orders
         }
         $business = $data['mode'] === 'business';
         $uuid = $business ? self::uuid((string)$data['account']['SELLER_ID'], $row) : null;
-        $claim = Shipments::change($row, 'CREATING', ['MODE' => $data['mode'], 'FINGERPRINT' => $confirmation]);
+        $count = $business ? count($data['payload']['postings']) : 0;
+        $claimData = ['MODE' => $data['mode'], 'FINGERPRINT' => $confirmation];
+        if ($business) {
+            $claimData['POSTINGS'] = json_encode(['expected'=>$count], JSON_THROW_ON_ERROR);
+        }
+        $claim = Shipments::change($row, 'CREATING', $claimData);
         try {
             $result = $business
                 ? Api::post((int)$row['ACCOUNT_ID'], '/v1/order/create', $data['payload'], $uuid)
@@ -193,6 +205,22 @@ final class Orders
             $number = trim((string)($result['order_number'] ?? ''));
             if (!self::validNumber($number) || !empty($result['error'])) {
                 throw new RuntimeException('Ответ не содержит подтверждённого номера заказа.');
+            }
+            if ($business) {
+                $byId = [];
+                foreach ($result['postings'] ?? [] as $part) {
+                    $index = (int)($part['request_id'] ?? ($count === 1 ? 1 : 0));
+                    $expected = $data['payload']['postings'][$index - 1] ?? null;
+                    if (!$expected || isset($byId[$index]) || !self::validNumber($part['posting_number'] ?? null)
+                        || (!empty($part['posting_external_id']) && $expected['posting_external_id'] !== $part['posting_external_id'])) {
+                        throw new RuntimeException('Некорректный номер посылки.');
+                    }
+                    $byId[$index] = $part['posting_number'];
+                }
+                if (count(array_unique($byId)) !== $count) {
+                    throw new RuntimeException('Ozon вернул не все номера посылок.');
+                }
+                ksort($byId);
             }
         } catch (Throwable $e) {
             // A timeout or HTTP 200 without a number is ambiguous. Do not retry a write.
@@ -211,7 +239,10 @@ final class Orders
                 $postings[] = (string)$posting['posting_number'];
             }
         }
-        $saved = Shipments::change($claim, 'CREATED', [
+        if ($business) {
+            $postings = array_values($byId);
+        }
+        $saved = Shipments::change($claim, $count > 1 ? 'MULTI' : 'CREATED', [
             'OZON_NUMBER' => $number, 'POSTINGS' => json_encode(array_values(array_unique($postings)), JSON_THROW_ON_ERROR),
         ]);
         self::syncTracking($saved);
@@ -259,22 +290,22 @@ final class Orders
 
     public static function isTerminal(array $row): bool
     {
-        return in_array($row['STATE'], ['CANCELLED', 'DELIVERED'], true)
-            || in_array(strtolower((string)($row['REMOTE_STATUS'] ?? '')), ['delivered', 'canceled', 'Подтверждена'], true);
+        return in_array($row['STATE'], ['CANCELLED', 'DELIVERED', 'PARTIAL'], true)
+            || in_array(strtolower((string)($row['REMOTE_STATUS'] ?? '')), ['delivered','canceled','cancelled','partially_delivered','Подтверждена'], true);
     }
 
     public static function canCancel(array $row): bool
     {
         return !empty($row['OZON_NUMBER']) && in_array($row['STATE'], ['CREATED', 'APPROVED'], true)
             && !self::isTerminal($row)
-            && !in_array(strtolower((string)($row['REMOTE_STATUS'] ?? '')), ['in_courier_service', 'unknown'], true);
+            && !in_array(strtolower((string)($row['REMOTE_STATUS'] ?? '')), ['in_courier_service', 'unknown','partial_delivery'], true);
     }
 
     public static function canRefresh(array $row): bool
     {
         return !empty($row['OZON_NUMBER']) && !self::isTerminal($row)
-            && ($row['STATE'] === 'CANCELLING' || ($row['MODE'] === 'business'
-                && in_array($row['STATE'], ['CREATED', 'APPROVING', 'APPROVED'], true)));
+            && ($row['STATE'] === 'CANCELLING' || ($row['MODE'] === 'seller' && $row['STATE'] === 'CREATED')
+                || ($row['MODE'] === 'business' && in_array($row['STATE'], ['CREATED', 'APPROVING', 'APPROVED','MULTI'], true)));
     }
 
     private static function actionable(array $row): void
@@ -368,13 +399,15 @@ final class Orders
 
     public static function statusTitle(string $status): string
     {
-        return self::POSTING_STATUSES[strtolower($status)] ?? $status;
+        return self::POSTING_STATUSES[strtolower($status)] ?? (in_array($status, self::CANCELLATION_STATUSES, true)
+            ? $status : SellerTracking::title($status));
     }
 
     public static function stateForStatus(string $mode, string $status, string $state = 'CREATED'): string
     {
         if ($mode === 'seller') {
             return match ($status) {
+                'delivered'=>'DELIVERED', 'cancelled'=>'CANCELLED', 'partially_delivered'=>'PARTIAL',
                 'Подтверждена' => 'CANCELLED',
                 'Отклонена' => 'CREATED',
                 'На подтверждении', 'Ожидает обработки' => 'CANCELLING',
@@ -483,7 +516,8 @@ final class Orders
         if ($state === $row['STATE'] && !array_diff_assoc($details, $row)) {
             return false;
         }
-        Shipments::change($row, $state, $details);
+        $updated = Shipments::change($row, $state, $details);
+        StatusMap::schedule($updated);
         return true;
     }
 
@@ -491,6 +525,15 @@ final class Orders
     {
         if (!self::canRefresh($row)) {
             throw new RuntimeException('Проверка недоступна при текущем состоянии отправления.');
+        }
+        if ($row['MODE'] === 'seller' && $row['STATE'] === 'CREATED') {
+            Tracking::seller($row);
+            return (string)Shipments::find((int)$row['SHIPMENT_ID'])['REMOTE_STATUS'];
+        }
+        if ($row['STATE'] === 'MULTI') {
+            $info = self::readPostings((int)$row['ACCOUNT_ID'], Tracking::data($row)['numbers']);
+            Tracking::business($row, $info);
+            return (string)Shipments::find((int)$row['SHIPMENT_ID'])['REMOTE_STATUS'];
         }
         $number = $row['MODE'] === 'business' ? self::posting($row) : $row['OZON_NUMBER'];
         $remote = self::readStatus((int)$row['ACCOUNT_ID'], $number);

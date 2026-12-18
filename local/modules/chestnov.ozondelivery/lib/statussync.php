@@ -8,7 +8,7 @@ use Bitrix\Main\Config\Option;
 use RuntimeException;
 use Throwable;
 
-/** Only reads Ozon and writes this module's shipment bindings, never a Sale order. */
+/** Refresh bindings. Explicitly configured sale transitions run as separate one-shot agents. */
 final class StatusSync
 {
     private const LOCK = 'chestnov_ozon_status_sync';
@@ -58,14 +58,19 @@ final class StatusSync
                         Shipments::change($row, $state);
                         $changed = true;
                     } elseif ($row['MODE'] === 'business') {
-                        $posting = Orders::posting($row);
                         if (!isset($byAccount[$id])) {
                             // Do not retry the same failed HTTP call for each row of a batch.
                             $byAccount[$id] = [];
                             $byAccount[$id] = self::fetchPostings($id, array_slice($rows, 0, $limit));
                         }
-                        $remote = $byAccount[$id][$posting] ?? throw new RuntimeException('Нет статуса отправления.');
-                        $changed = Orders::applyStatus($row, $remote);
+                        if ($row['STATE'] === 'MULTI') {
+                            $changed = Tracking::business($row, $byAccount[$id]);
+                        } else {
+                            $remote = $byAccount[$id][Orders::posting($row)] ?? throw new RuntimeException('Нет статуса отправления.');
+                            $changed = Orders::applyStatus($row, $remote);
+                        }
+                    } elseif ($row['STATE'] === 'CREATED') {
+                        $changed = Tracking::seller($row);
                     } else {
                         $remote = Orders::readStatus($id, $row['OZON_NUMBER']);
                         $changed = Orders::applyStatus($row, $remote);
@@ -104,8 +109,8 @@ final class StatusSync
                 '>SHIPMENT_ID' => $cursor,
                 [
                     'LOGIC' => 'OR',
-                    ['=MODE' => 'business', '@STATE' => ['CREATED', 'APPROVING', 'APPROVED', 'CANCELLING']],
-                    ['=MODE' => 'seller', '=STATE' => 'CANCELLING'],
+                    ['=MODE' => 'business', '@STATE' => ['CREATED', 'APPROVING', 'APPROVED', 'CANCELLING', 'MULTI']],
+                    ['=MODE' => 'seller', '@STATE'=>['CANCELLING','CREATED']],
                 ],
             ],
             'order' => ['SHIPMENT_ID' => 'ASC'],
@@ -119,12 +124,20 @@ final class StatusSync
         foreach ($rows as $row) {
             if ((int)$row['ACCOUNT_ID'] === $account && $row['MODE'] === 'business' && Orders::canRefresh($row)) {
                 try {
-                    $numbers[] = Orders::posting($row);
+                    if ($row['STATE'] === 'MULTI') {
+                        array_push($numbers, ...Tracking::data($row)['numbers']);
+                    } else {
+                        $numbers[] = Orders::posting($row);
+                    }
                 } catch (RuntimeException) {
                     // A missing or ambiguous number is reported separately in the main loop.
                 }
             }
         }
-        return Orders::readPostings($account, $numbers);
+        $result = [];
+        foreach (array_chunk(array_unique($numbers), 100) as $chunk) {
+            $result += Orders::readPostings($account, $chunk);
+        }
+        return $result;
     }
 }

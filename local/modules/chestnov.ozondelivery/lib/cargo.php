@@ -16,7 +16,7 @@ final class Cargo
         return ['currency_code' => 'RUB', 'units' => intdiv($kopecks,100), 'nanos' => ($kopecks % 100) * 10000000];
     }
 
-    public static function fromShipment(Shipment $shipment, int $accountId): array
+    public static function fromShipment(Shipment $shipment, int $accountId, ?int $deliveryId = null): array
     {
         $rows = [];
         foreach ($shipment->getShipmentItemCollection() as $line) {
@@ -30,11 +30,11 @@ final class Cargo
                 'currency' => $item->getCurrency(),
             ];
         }
-        return self::resolve($rows, $accountId);
+        return self::resolve($rows, $accountId, $deliveryId ?? (int)$shipment->getDeliveryId());
     }
 
     /** Fetch catalog data by batches, preserving the SKU actually ordered. */
-    private static function resolve(array $rows, int $accountId): array
+    private static function resolve(array $rows, int $accountId, int $deliveryId): array
     {
         if (!$rows || count($rows) > 1000) {
             throw new \DomainException('Для доставки нужно от 1 до 1000 позиций.');
@@ -47,6 +47,11 @@ final class Cargo
         }
         $byProduct = [];
         if ($business) {
+            $config = \Bitrix\Sale\Delivery\Services\Manager::getById($deliveryId)['CONFIG']['MAIN'] ?? [];
+            $limit = filter_var($config['BOX_LIMIT'] ?? 0, FILTER_VALIDATE_INT);
+            if ($limit === false || $limit < 0) {
+                throw new \DomainException('Укажите целое число товаров в посылке.');
+            }
             $products = ProductTable::getList(['filter'=>['@ID'=>$ids], 'select'=>['ID','WEIGHT','WIDTH','HEIGHT','LENGTH']]);
             while ($p = $products->fetch()) {
                 $byProduct[$p['ID']] = $p;
@@ -75,7 +80,14 @@ final class Cargo
                 }
             }
         }
-        return self::assemble($rows, $byProduct, $business);
+        $items = self::assemble($rows, $byProduct, $business);
+        if ($business && $limit) {
+            foreach ($items as &$item) {
+                $item['box_limit'] = $limit;
+            }
+            unset($item);
+        }
+        return $items;
     }
 
     public static function assemble(array $rows, array $metadata, bool $business): array

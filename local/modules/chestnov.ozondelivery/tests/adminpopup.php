@@ -34,11 +34,12 @@ namespace Bitrix\Main {
 }
 
 namespace Chestnov\OzonDelivery {
-    foreach (['access','audit','batch'] as $name) require_once __DIR__ . '/../lib/'.$name.'.php';
+    foreach (['access','audit','batch','tracking'] as $name) require_once __DIR__ . '/../lib/'.$name.'.php';
 
     final class Manage
     {
         public static function candidates(int $id): array { return []; }
+        public static function courierOrder(int $orderId, int $shipmentId): bool { return false; }
         public static function services(): array { return [123=>'Тестовая доставка']; }
         public static function canRecover(array $row): bool { return false; }
         public static function search(int $orderId, int $sid, int $service, string $city, string $id): array
@@ -51,6 +52,12 @@ namespace Chestnov\OzonDelivery {
     {
         public static array $rows = [];
         public static function find(int $shipmentId): ?array { return self::$rows[$shipmentId] ?? null; }
+        public static function change(array $previous, string $state, array $fields): array
+        {
+            $id = $previous['SHIPMENT_ID'];
+            verify($previous === self::$rows[$id], 'The parcel action must use the current shipment revision');
+            return self::$rows[$id] = ['STATE'=>$state, 'REVISION'=>$previous['REVISION'] + 1] + $fields + $previous;
+        }
         public static function page(int $orderId, int $page): array
         {
             $all = array_filter(self::$rows, static fn($r) => !$orderId || $r['ORDER_ID'] === $orderId);
@@ -61,12 +68,40 @@ namespace Chestnov\OzonDelivery {
         }
     }
 
+    final class Api
+    {
+        public static function label(int $account, string $posting): string
+        {
+            Orders::$calls[] = ['label', $account, $posting];
+            return '%PDF-fixture-' . $posting;
+        }
+        public static function post(int $account, string $path, array $data): array
+        {
+            Orders::$calls[] = [$path, $account, $data];
+            return [];
+        }
+    }
+
     final class Orders
     {
-        public const STATES = ['READY' => 'Ready', 'CREATED' => 'Created', 'CANCELLING' => 'Pending'];
+        public const STATES = ['READY' => 'Ready', 'CREATED' => 'Created', 'CANCELLING' => 'Pending',
+            'MULTI' => 'Multiple parcels', 'APPROVED' => 'Approved'];
         public static array $calls = [];
-        public static function canCancel(array $row): bool { return $row['STATE'] === 'CREATED'; }
-        public static function canRefresh(array $row): bool { return $row['STATE'] === 'CANCELLING'; }
+        public static function statusTitle(string $status): string { return 'display-' . $status; }
+        public static function canCancel(array $row): bool { return in_array($row['STATE'], ['CREATED','APPROVED'], true); }
+        public static function canRefresh(array $row): bool { return in_array($row['STATE'], ['CANCELLING','MULTI','APPROVED'], true); }
+        public static function posting(array $row): string
+        {
+            $numbers = Tracking::data($row)['numbers'];
+            verify(count($numbers) === 1, 'Unexpected single-posting request for multiple parcels');
+            return $numbers[0];
+        }
+        public static function readStatus(int $account, string $number): array
+        {
+            self::$calls[] = ['read', $account, $number];
+            $row = Shipments::$rows[15];
+            return ['order_number'=>$row['OZON_NUMBER'], 'posting_number'=>$number, 'status'=>Tracking::data($row)['details'][$number]];
+        }
         public static function preview(array $row): array
         {
             self::$calls[] = ['preview', $row['SHIPMENT_ID']];
@@ -121,7 +156,7 @@ namespace {
             public function AuthForm(string $text): void { echo 'AUTH_REQUIRED'; }
             public function RestartBuffer(): void { if (ob_get_level()) ob_clean(); }
         };
-        $bindings = [11 => 8, 12 => 8, 13 => 9, 14 => 8];
+        $bindings = [11 => 8, 12 => 8, 13 => 9, 14 => 8, 15 => 8, 16 => 8];
         foreach ($fixture['ids'] as $sid) {
             Shipments::$rows[$sid] = [
                 'SHIPMENT_ID' => $sid, 'ORDER_ID' => $bindings[$sid], 'ACCOUNT_ID' => 1,
@@ -129,6 +164,23 @@ namespace {
                 'ETA' => 'ETA', 'MODE' => 'seller', 'STATE' => $sid === 12 ? 'CREATED' : 'READY',
                 'POSTINGS' => '', 'REVISION' => 3, 'OZON_NUMBER' => $sid === 12 ? 'OZ-TEST-12' : '',
             ];
+            if ($sid === 15) {
+                $details = [
+                    'BOX-A'=>'created', 'BOX-B'=>'ready_for_shipping', 'BOX-C'=>'in_courier_service',
+                    'BOX-D'=>'delivered', 'BOX-E'=>'canceled', 'BOX-F'=>'created',
+                    'BOX-G'=>'ready_for_shipping', 'BOX-H'=>'forming_failed', 'BOX-I'=>'unknown', 'BOX-J'=>'on_way',
+                ];
+                Shipments::$rows[$sid] = [
+                    'ACCOUNT_ID'=>2, 'MODE'=>'business', 'STATE'=>'MULTI', 'OZON_NUMBER'=>'OZ-TEST-15', 'REMOTE_STATUS'=>'mixed',
+                    'POSTINGS'=>json_encode(['numbers'=>array_keys($details), 'details'=>$details,
+                        'pending'=>['BOX-F'=>'approve', 'BOX-G'=>'cancel']], JSON_THROW_ON_ERROR),
+                ] + Shipments::$rows[$sid];
+            } elseif ($sid === 16) {
+                Shipments::$rows[$sid] = [
+                    'ACCOUNT_ID'=>2, 'MODE'=>'business', 'STATE'=>'APPROVED', 'OZON_NUMBER'=>'OZ-TEST-16',
+                    'REMOTE_STATUS'=>'ready_for_shipping', 'POSTINGS'=>'["BOX-SINGLE"]',
+                ] + Shipments::$rows[$sid];
+            }
         }
         $root = sys_get_temp_dir() . '/chestnov_popup_' . bin2hex(random_bytes(8));
         $_SERVER['DOCUMENT_ROOT'] = $root;
@@ -174,7 +226,7 @@ namespace {
         return [$html, ...$result];
     }
 
-    function popup(string $html, int $shipmentId = 0, bool $updated = false): DOMXPath
+    function popup(string $html, int $shipmentId = 0, bool $updated = false, int $revision = 3): DOMXPath
     {
         verify(!str_contains($html, 'TEST_ADMIN_'), 'Fragment leaked the Bitrix header or footer');
         verify(!str_contains($html, '<sample>'), 'Unescaped address in response');
@@ -196,7 +248,7 @@ namespace {
             if ($form) {
                 verify(strtolower($node->getAttribute('method')) === 'post', 'Unexpected popup form method');
                 verify(($params['shipment_id'] ?? '') === (string)$shipmentId, 'Form links to a different shipment');
-                foreach (['shipment_id' => (string)$shipmentId, 'revision' => '3', 'sessid' => 'fixture-session', 'operation' => $node->getAttribute('data-operation')] as $key => $value) {
+                foreach (['shipment_id' => (string)$shipmentId, 'revision' => (string)$revision, 'sessid' => 'fixture-session', 'operation' => $node->getAttribute('data-operation')] as $key => $value) {
                     verify($value !== '' && $path->query('.//input[@name="' . $key . '" and @value="' . $value . '"]', $node)->length === 1,
                         'Incorrect form value ' . $key);
                 }
@@ -253,6 +305,96 @@ namespace {
     popup($html, 12, true);
     verify($calls === [['cancel', 12, 508]] && str_contains($html, 'Pending'), 'Cancel did not refresh shipment');
 
+    // Both cards belong to the same order. Only MULTI uses parcel-scoped forms.
+    $multi = ['shipment_id'=>'15'] + $scope;
+    $multiPost = ['shipment_id'=>'15'] + $post;
+    $single = ['shipment_id'=>'16'] + $scope;
+    $ids = [15, 16];
+    [$html, $status, $calls] = render($single, ids: $ids);
+    $path = popup($html, 16);
+    verify($status === 200 && !$calls && !str_contains($html, 'BOX-A')
+        && $path->query('//tbody/tr[td[1]="BOX-SINGLE" and normalize-space(td[2])="display-ready_for_shipping"]')->length === 1
+        && !$path->query('//tbody//form | //input[@name="posting"]')->length
+        && $path->query('//form[@data-operation="label"]')->length === 1,
+        'The original single-parcel card must keep its shipment-level label button');
+    [$pdf, $status, $calls] = render($single, ['shipment_id'=>'16', 'operation'=>'label'] + $post, $ids);
+    verify($status === 200 && $pdf === '%PDF-fixture-BOX-SINGLE' && $calls === [['label', 2, 'BOX-SINGLE']],
+        'Single shipment resolves its only posting without a form parameter');
+
+    [$html, $status, $calls] = render($multi, ids: $ids);
+    $path = popup($html, 15);
+    $expected = [
+        'BOX-A'=>['created', ['confirm_approve','reasons']],
+        'BOX-B'=>['ready_for_shipping', ['label','reasons']],
+        'BOX-C'=>['in_courier_service', []],
+        'BOX-D'=>['delivered', []],
+        'BOX-E'=>['canceled', []],
+        'BOX-F'=>['created', [], 'Запрошена сборка'],
+        'BOX-G'=>['ready_for_shipping', [], 'Запрошена отмена'],
+        'BOX-H'=>['forming_failed', ['confirm_approve','reasons']],
+        'BOX-I'=>['unknown', []],
+        'BOX-J'=>['on_way', ['reasons']],
+    ];
+    verify($status === 200 && !$calls && !str_contains($html, 'BOX-SINGLE')
+        && $path->query('//tbody/tr')->length === count($expected), 'Only this shipment’s parcels are shown');
+    foreach ($expected as $number => $spec) {
+        $rows = $path->query('//tbody/tr[td[1]="' . $number . '"]');
+        verify($rows->length === 1, 'Expected one row for ' . $number);
+        $row = $rows->item(0);
+        $caption = $path->evaluate('normalize-space(td[2])', $row);
+        verify(str_contains($caption, 'display-' . $spec[0])
+            && (isset($spec[2]) ? str_contains($caption, $spec[2]) : !str_contains($caption, 'Запрошена')),
+            'Parcel status and pending operation are bound to ' . $number);
+        $buttons = [];
+        foreach ($path->query('./td[3]/form', $row) as $form) {
+            $buttons[] = $form->getAttribute('data-operation');
+            verify($path->query('.//button[@type="submit"]', $form)->length === 1
+                && $path->query('.//input[@name="posting"]', $form)->length === 1
+                && $path->evaluate('string(.//input[@name="posting"]/@value)', $form) === $number,
+                'Button points to the wrong parcel in row ' . $number);
+        }
+        sort($buttons);
+        verify($buttons === $spec[1], 'Unexpected parcel actions for ' . $number);
+    }
+    verify($path->query('//form[not(ancestor::tr) and not(@data-operation="sync" or @data-operation="refresh")]')->length === 0
+        && $path->query('//form[@data-operation="sync" or @data-operation="refresh"]')->length === 2,
+        'Refresh and tracking sync belong to the shipment; no blanket parcel actions');
+    [$pdf, $status, $calls] = render($multi, ['operation'=>'label', 'posting'=>'BOX-B'] + $multiPost, $ids);
+    verify($status === 200 && $pdf === '%PDF-fixture-BOX-B' && $calls === [['label', 2, 'BOX-B']],
+        'Label belongs only to the selected ready parcel');
+
+    foreach ([['confirm_approve','approve','BOX-A','сборка'], ['reasons','cancel','BOX-B','отмена']] as [$start, $action, $number, $pending]) {
+        [$html, $status, $calls] = render($multi, ['operation'=>$start, 'posting'=>$number] + $multiPost, $ids);
+        $path = popup($html, 15);
+        $confirm = $path->query('//form[@data-operation="' . $action . '"]');
+        verify($status === 200 && !$calls && $confirm->length === 1 && !$path->query('//tbody//form')->length,
+            'One parcel confirmation, without unrelated action buttons');
+        $form = $confirm->item(0);
+        verify(str_contains($form->textContent, $number)
+            && $path->query('.//input[@name="confirm" and @required]', $form)->length === 1,
+            'Confirmation must name and require approval for ' . $number);
+        $submitted = [];
+        foreach ($path->query('.//input', $form) as $input) {
+            $submitted[$input->getAttribute('name')] = $input->getAttribute('value');
+        }
+        verify(($submitted['posting'] ?? '') === $number, 'Confirmation lost selected parcel');
+        [$html, $status, $calls] = render($multi, $submitted, $ids);
+        $path = popup($html, 15, true, 4);
+        verify($calls === [['read', 2, $number], ['/v1/posting/' . $action, 2, ['posting_number'=>$number]]]
+            && $path->query('//tbody/tr[td[1]="' . $number . '" and contains(td[2],"Запрошена ' . $pending . '") and not(.//form)]')->length === 1,
+            'Only the chosen parcel is submitted and marked pending for ' . $action);
+    }
+    foreach ([
+        ['approve', 'BOX-B'], ['cancel', 'BOX-C'], ['cancel', 'BOX-D'], ['approve', 'BOX-F'],
+        ['label', 'BOX-G'], ['label', 'BOX-A'], ['cancel', 'BOX-SINGLE'], ['approve', ''],
+        ['approve', 'BOX-A', 'N'], ['cancel', 'BOX-B', 'N'],
+    ] as $invalid) {
+        [$html, $status, $calls] = render($multi,
+            ['operation'=>$invalid[0], 'posting'=>$invalid[1], 'confirm'=>$invalid[2] ?? 'Y'] + $multiPost, $ids);
+        verify(!$calls && popup($html, 15)->query('//*[@role="alert"]')->length === 1,
+            'Invalid parcel action must be rejected before any remote call');
+    }
+
     foreach ([
         'session' => [$detail, ['sessid' => 'wrong'] + $create],
         'revision' => [$detail, ['revision' => '2'] + $create],
@@ -279,5 +421,5 @@ namespace {
     verify($status === 200 && str_contains($html,'data-ozon-choice="123:42"') && !str_contains($html, '<sample>'), 'New order picker');
     [$html, $status] = render($new, $select, admin:false);
     verify($status === 403 && !str_contains($html,'Address-'), 'No pickup search without permissions');
-    echo "OK admin popup: order scope, navigation, preview, create, cancellation, permissions, CSRF, revision, confirmation\n";
+    echo "OK admin popup: order scope, navigation, preview, create, cancellation, permissions, CSRF, revision, confirmation, single and multi-parcel actions\n";
 }

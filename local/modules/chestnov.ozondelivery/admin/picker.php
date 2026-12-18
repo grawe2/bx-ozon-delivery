@@ -5,10 +5,19 @@ if (!isset($begin, $finish, $newOrder, $esc) || !$newOrder && !$editable) {
     return;
 }
 $back = $url(['order_id'=>$orderId, 'shipment_id'=>$shipmentId]);
+if (!$newOrder && !empty($courierOrder)) {
+    require __DIR__ . '/courier.php';
+    return;
+}
 ?>
 <details class="ch-oz-picker" <?= $newOrder || empty($row['POINT_ID']) || $choice || $found !== null || $error ? 'open' : '' ?>>
     <summary><?= empty($row['POINT_ID']) ? 'Выбрать пункт выдачи' : 'Изменить пункт выдачи' ?></summary>
-    <?php if ($choice): ?>
+    <?php if ($newOrder): ?>
+        <p>Для доставки курьером Ozon сохраните заказ без выбора ПВЗ. Затем откройте нужную отгрузку и задайте адрес курьера.</p>
+    <?php endif; ?>
+    <?php if ($newOrder && !$services): ?>
+        <p>Служб доставки Ozon в пункты выдачи нет.</p>
+    <?php elseif ($choice): ?>
         <div class="ch-oz-card">
             <strong><?= $esc($choice['name']) ?> · №<?= $esc($choice['id']) ?></strong>
             <p><?= $esc($choice['address']) ?></p>

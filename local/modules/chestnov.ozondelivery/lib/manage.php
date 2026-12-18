@@ -11,7 +11,7 @@ use Bitrix\Sale\Shipment;
 use DomainException;
 use RuntimeException;
 
-/** Administrative pickup changes always use the selected shipment's actual service and basket. */
+/** Адрес и ПВЗ проверяются по службе доставки и товарам выбранной отгрузки. */
 final class Manage
 {
     public static function candidates(int $id): array
@@ -35,17 +35,34 @@ final class Manage
             && trim((string)$shipment->getField('TRACKING_NUMBER')) === '';
     }
 
+    public static function isCourier(Shipment $shipment): bool
+    {
+        $service = Manager::getById((int)$shipment->getDeliveryId());
+        return ($service['CONFIG']['MAIN']['KIND'] ?? 'pickup') === 'courier';
+    }
+
+    public static function courierOrder(int $orderId, int $shipmentId): bool
+    {
+        if (!Access::canView($orderId)) {
+            return false;
+        }
+        $shipment = Order::load($orderId)?->getShipmentCollection()->getItemById($shipmentId);
+        return $shipment instanceof Shipment && !$shipment->isSystem() && self::isCourier($shipment);
+    }
+
     public static function services(): array
     {
         if (!Access::canWrite()) {
             return [];
         }
-        $rows = Table::getList(['select'=>['ID','NAME'], 'filter'=>[
+        $rows = Table::getList(['select'=>['ID','NAME','CONFIG'], 'filter'=>[
             '@CLASS_NAME'=>[Handler::class, '\\'.Handler::class], '=ACTIVE'=>'Y',
         ]]);
         $result = [];
         while ($row = $rows->fetch()) {
-            $result[(int)$row['ID']] = $row['NAME'];
+            if (($row['CONFIG']['MAIN']['KIND'] ?? 'pickup') === 'pickup') {
+                $result[(int)$row['ID']] = $row['NAME'];
+            }
         }
         return $result;
     }
@@ -67,7 +84,10 @@ final class Manage
     public static function search(int $orderId, int $shipmentId, int $delivery, string $city, string $id): array
     {
         if ($orderId) {
-            [$order, , $account] = self::context($orderId, $shipmentId);
+            [$order, $shipment, $account] = self::context($orderId, $shipmentId);
+            if (self::isCourier($shipment)) {
+                throw new DomainException('Для курьера укажите адрес дома вместо ПВЗ.');
+            }
         } else {
             if ($shipmentId || !isset(self::services()[$delivery])) {
                 throw new DomainException('Выберите действующую службу Ozon.');
@@ -108,16 +128,33 @@ final class Manage
         return $ids ? Points::info($account, array_values($ids)) : [];
     }
 
-    private static function check(Order $order, Shipment $shipment, int $account, string $id): array
+    private static function check(Order $order, Shipment $shipment, int $account, string $id, ?array $courier = null): array
     {
         $props = Checkout::properties($order);
         $phone = Phone::normalize((string)($props['phone'] ? $props['phone']->getValue() : ''));
-        $point = Points::info($account, [Delivery::pointId($id)])[0] ?? null;
-        if (!$point || (string)$point['id'] !== $id || empty($point['address'])) {
-            throw new DomainException('Пункт выдачи недоступен. Выберите другой.');
+        if (self::isCourier($shipment) !== ($courier !== null)) {
+            throw new DomainException('Проверьте выбранный способ доставки и адрес получения.');
+        }
+        if ($courier !== null) {
+            foreach (['latitude', 'longitude'] as $coordinate) {
+                if (is_string($courier[$coordinate] ?? null)) {
+                    $courier[$coordinate] = str_replace(',', '.', trim($courier[$coordinate]));
+                }
+            }
+            $city = Checkout::cityQuery($props['location'] ? (string)$props['location']->getValue() : '');
+            $courier = Courier::normalize($courier, $city);
+            $point = Courier::point($courier);
+            if ($id !== '' && !hash_equals($point['id'], $id)) {
+                throw new DomainException('Адрес изменился. Проверьте его ещё раз.');
+            }
+        } else {
+            $point = Points::info($account, [Delivery::pointId($id)])[0] ?? null;
+            if (!$point || (string)$point['id'] !== $id || empty($point['address'])) {
+                throw new DomainException('Пункт выдачи недоступен. Выберите другой.');
+            }
         }
         $items = Cargo::fromShipment($shipment, $account);
-        $quote = Delivery::checkout($account, $items, $id, $phone);
+        $quote = Delivery::checkout($account, $items, $point['id'], $phone, $courier);
         if (!empty($quote['email_required']) && (!$props['email'] || !filter_var($props['email']->getValue(), FILTER_VALIDATE_EMAIL))) {
             throw new DomainException('Для этого получателя заполните электронную почту в заказе.');
         }
@@ -144,7 +181,7 @@ final class Manage
             }
         }
         if (!$address->setValue($point['address'])->isSuccess()) {
-            throw new RuntimeException('Не удалось записать адрес ПВЗ.');
+            throw new RuntimeException('Не удалось записать адрес доставки.');
         }
         return true;
     }
@@ -169,20 +206,21 @@ final class Manage
         return $point;
     }
 
-    public static function choose(int $orderId, int $shipmentId, int $revision, string $id, ?string $digest): array
+    public static function choose(int $orderId, int $shipmentId, int $revision, string $id, ?string $digest,
+        ?array $courier = null): array
     {
         [$order, $shipment, $account] = self::context($orderId, $shipmentId);
         $binding = Shipments::find($shipmentId);
         if ((int)($binding['REVISION'] ?? 0) !== $revision
             || ($binding && ((int)$binding['ORDER_ID'] !== $orderId || $binding['STATE'] !== 'READY'))) {
-            throw new DomainException('Отгрузка уже изменилась. Проверьте её перед выбором ПВЗ.');
+            throw new DomainException('Отгрузка уже изменилась. Проверьте её перед выбором адреса.');
         }
-        $point = self::check($order, $shipment, $account, $id);
+        $point = self::check($order, $shipment, $account, $id, $courier);
         if ($digest === null) {
             return $point;
         }
         if (!hash_equals($point['digest'], $digest)) {
-            throw new DomainException('Состав или условия изменились. Проверьте ПВЗ ещё раз.');
+            throw new DomainException('Состав или условия изменились. Проверьте доставку ещё раз.');
         }
         Shipments::bind($orderId, $shipmentId, $account, $point, $revision, static function () use ($order, $point) {
             if (self::address($order, $point)) {
@@ -192,7 +230,7 @@ final class Manage
                 }
             }
         });
-        Audit::write('PICKUP_CHANGED', $account, $orderId);
+        Audit::write($courier === null ? 'PICKUP_CHANGED' : 'COURIER_CHANGED', $account, $orderId);
         return $point;
     }
 
@@ -218,20 +256,42 @@ final class Manage
         $state = 'CREATED';
         $fields = ['OZON_NUMBER'=>$number, 'POSTINGS'=>'[]'];
         if ($row['MODE'] === 'business') {
-            $reply = Orders::readStatus($account, $posting);
-            if ($reply['order_number'] !== $number || $reply['posting_external_id'] !== "$id-$sid-1"
-                || ($reply['order_external_id'] !== '' && $reply['order_external_id'] !== "$id-$sid")
-                || ($reply['delivery_point_id'] !== '' && $reply['delivery_point_id'] !== (string)$row['POINT_ID'])) {
-                throw new DomainException('В Ozon не совпали заказ, отгрузка или пункт выдачи.');
+            $expected = (int)(json_decode((string)$row['POSTINGS'], true)['expected'] ?? 1);
+            $numbers = preg_split('/[,\s]+/', trim($posting), -1, PREG_SPLIT_NO_EMPTY);
+            if ($expected < 1 || $expected > 100 || count($numbers) !== $expected || count(array_unique($numbers)) !== $expected) {
+                throw new DomainException('Укажите все номера посылок. Ожидается '. $expected . '.');
             }
-            $state = Orders::stateForStatus('business', $reply['status']);
-            $fields['POSTINGS'] = json_encode([$posting], JSON_THROW_ON_ERROR);
-            $fields['REMOTE_STATUS'] = $reply['status'];
-            $fields['DELIVERY_AT'] = $reply['delivery_at'];
+            $replies = Orders::readPostings($account, $numbers);
+            $byIndex = [];
+            foreach ($numbers as $part) {
+                $reply = $replies[$part] ?? null;
+                if (!$reply || $reply['order_number'] !== $number
+                    || !preg_match('/^'.$id.'-'.$sid.'-([1-9]\d*)$/D', $reply['posting_external_id'], $match)
+                    || (int)$match[1] > $expected || isset($byIndex[$match[1]])
+                    || ($reply['order_external_id'] !== '' && $reply['order_external_id'] !== "$id-$sid")
+                    || ($reply['delivery_point_id'] !== '' && $reply['delivery_point_id'] !== (string)$row['POINT_ID'])) {
+                    throw new DomainException('В Ozon не совпали заказ, отгрузка или пункт выдачи.');
+                }
+                $byIndex[$match[1]] = $part;
+            }
+            ksort($byIndex);
+            $fields['POSTINGS'] = json_encode(array_values($byIndex), JSON_THROW_ON_ERROR);
+            if ($expected === 1) {
+                $state = Orders::stateForStatus('business', $reply['status']);
+                $fields['REMOTE_STATUS'] = $reply['status'];
+                $fields['DELIVERY_AT'] = $reply['delivery_at'];
+            } else {
+                $state = 'MULTI';
+            }
         } elseif ($row['MODE'] !== 'seller' || $posting !== '') {
             throw new DomainException('Проверьте тип кабинета Ozon.');
         }
         $saved = Shipments::recover($row, $state, $fields);
+        if ($state === 'MULTI') {
+            Tracking::business($saved, $replies);
+            $saved = Shipments::find($sid);
+            $state = $saved['STATE'];
+        }
         Audit::write('MANUAL_RECOVERY', $account, $id);
         if (!in_array($state, ['CANCELLED', 'CANCELLING'], true)) {
             Orders::syncTracking($saved);

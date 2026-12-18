@@ -125,6 +125,8 @@ final class Shipments
                 'ACCOUNT_ID' => $accountId, 'POINT_ID' => $pointId,
                 'ADDRESS' => (string)($point['address'] ?? ''), 'NAME' => (string)($point['name'] ?? ''),
                 'PHONE' => (string)($point['phone'] ?? ''), 'ETA' => (string)($point['eta'] ?? ''),
+                // Before submission, keep the validated destination in the payload. On creation it is replaced by tracking data.
+                'POSTINGS' => isset($point['courier']) ? json_encode(['destination'=>$point['courier']], JSON_THROW_ON_ERROR) : '',
             ];
             if ($saveAddress) {
                 $db = Application::getConnection();
@@ -139,11 +141,11 @@ final class Shipments
                 } else {
                     $result = ShipmentRecordTable::add($fields + [
                         'SHIPMENT_ID' => $shipmentId, 'ORDER_ID' => $orderId, 'REVISION' => 1,
-                        'STATE' => 'READY', 'OZON_NUMBER' => '', 'POSTINGS' => '', 'MODE' => '',
+                        'STATE' => 'READY', 'OZON_NUMBER' => '', 'MODE' => '',
                     ]);
                 }
                 if (!$result->isSuccess()) {
-                    throw new RuntimeException('Не удалось записать ПВЗ для отгрузки.');
+                    throw new RuntimeException('Не удалось записать место доставки для отгрузки.');
                 }
                 if ($saveAddress) {
                     $db->commitTransaction();

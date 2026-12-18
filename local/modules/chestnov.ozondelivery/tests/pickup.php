@@ -289,6 +289,7 @@ namespace Chestnov\OzonDelivery {
     final class Api
     {
         public static array $calls = [];
+        public static string $deliveryType = 'PVZ';
         public static function post(int $account, string $endpoint, array $params): array
         {
             same($account, 7);
@@ -311,7 +312,7 @@ namespace Chestnov\OzonDelivery {
                 ]]],
                 '/v2/delivery/checkout' => ['splits' => [[
                     'items' => [['offer_id' => 'sku-101', 'quantity' => 2]],
-                    'delivery_method' => ['id' => 5, 'timeslots' => [[
+                    'delivery_method' => ['id' => 5, 'delivery_type'=>self::$deliveryType, 'timeslots' => [[
                         'timeslot_id' => 6, 'logistic_date_range' => ['from'=>'2030-01-07T08:00:00Z', 'to' => '2030-01-07T10:00:00Z'],
                         'client_date_range' => ['to' => '2030-01-08T10:00:00Z'],
                     ]]],
@@ -321,7 +322,7 @@ namespace Chestnov\OzonDelivery {
         }
     }
 
-    foreach (['phone', 'delivery', 'business', 'cargo', 'points', 'shipments', 'checkout', 'handler'] as $name) {
+    foreach (['phone', 'courier', 'delivery', 'business', 'cargo', 'points', 'shipments', 'checkout', 'handler'] as $name) {
         require __DIR__ . '/../lib/' . $name . '.php';
     }
 
@@ -536,5 +537,131 @@ namespace Chestnov\OzonDelivery {
     $shipment->quantity = 2;
     same($auto->calculate($shipment)->price, 125.45);
     same(request('restore'), ['point'=>null]);
-    echo "OK: расчёт ПВЗ, запросы, сессия, подмена, свойства заказа, сохранение, привязка к отгрузке.\n";
+    // Курьер Seller. Передаём строки из формы checkout.js, без полей выбора ПВЗ.
+    $_SESSION = Context::$post = Api::$calls = [];
+    $connection['MAIN']['TARIFF'] = 'fixed';
+    $connection['MAIN']['KIND'] = 'courier';
+    Manager::$row['CONFIG'] = $connection;
+    $courier = new Handler($connection);
+    $order = new Order();
+    $shipment = new Shipment($order);
+    $event = new Event(['ENTITY'=>$order, 'IS_NEW'=>true]);
+    same(count($courier->calculate($shipment)->errors), 1); // Бизнес.
+    Accounts::$business = false;
+    $noKey = $connection;
+    $noKey['MAIN']['YANDEX_KEY'] = '  ';
+    same(count((new Handler($noKey))->calculate($shipment)->errors), 1);
+    $fields = [
+        'city'=>'Екатеринбург', 'street'=>'Тестовая', 'house_number'=>'15к2', 'apartment'=>'90',
+        'latitude'=>'56.8351333816', 'longitude'=>'60.631422',
+    ];
+    $post = static function (string $action, array $values = []): array {
+        $body = $values + ['action'=>$action, 'delivery'=>'123', 'site'=>'s1', 'location'=>'EKB',
+            'sessid'=>'test-session', 'phone'=>'79995552323'];
+        parse_str(http_build_query($body), $input);
+        return Checkout::pickup($input);
+    };
+    Manager::$row['CONFIG']['MAIN']['KIND'] = 'pickup';
+    $handler->calculate($shipment);
+    $post('check');
+    blocked('courier', $fields); // В режиме ПВЗ нельзя выбрать адрес курьера.
+    Manager::$row['CONFIG'] = $connection;
+    $calc = $courier->calculate($shipment);
+    same($calc->errors, []);
+    same($calc->price, 125.45);
+    same(str_contains($calc->description, 'data-kind="courier"'), true);
+    same(str_contains($calc->description, 'data-city="Россия, Свердловская область, Екатеринбург"'), true);
+    same($post('restore'), ['point'=>null]);
+    blocked('courier', $fields);
+    same($post('check'), ['emailRequired'=>true]);
+    $checked = $_SESSION;
+    $before = count(Api::$calls);
+    foreach (['map','points','city','select'] as $operation) {
+        blocked($operation);
+    }
+    foreach ([
+        ['phone'=>'79995550000'], ['location'=>'VLG'], ['city'=>'Москва'], ['street'=>' '],
+        ['house_number'=>''], ['apartment'=>str_repeat('1', 51)], ['latitude'=>'0'], ['latitude'=>'91'],
+        ['longitude'=>'-181'], ['longitude'=>'abc'], ['latitude'=>''], ['street'=>str_repeat('Я', 201)],
+    ] as $invalid) {
+        $_SESSION = $checked; // Проверяем каждую ошибку независимо от ограничения частоты.
+        blocked('courier', $invalid + $fields);
+        same($post('restore'), ['point'=>null]);
+    }
+    same(count(Api::$calls), $before);
+    $_SESSION = $checked;
+    blocked('courier', $fields); // Ozon вернул PVZ вместо COURIER.
+    same(end(Api::$calls)[0], '/v2/delivery/checkout');
+    same($post('restore'), ['point'=>null]);
+    Api::$deliveryType = 'COURIER';
+    $withoutApartment = $post('courier', ['apartment'=>''] + $fields)['point'];
+    same(isset($withoutApartment['courier']['apartment']), false);
+    same($withoutApartment['address'], 'Екатеринбург, Тестовая, д. 15к2');
+    $picked = $post('courier', $fields);
+    $destination = [
+        'country'=>'Россия', 'city'=>'Екатеринбург', 'street'=>'Тестовая', 'house_number'=>'15к2',
+        'apartment'=>'90', 'coordinates'=>['latitude'=>56.8351334, 'longitude'=>60.631422],
+    ];
+    $point = $picked['point'];
+    $id = $point['id'];
+    same(preg_match('/^courier-[a-f0-9]{16}$/D', $id), 1);
+    same($id !== $withoutApartment['id'], true);
+    same($point['courier'], $destination);
+    same($point['kind'], 'courier');
+    same($point['address'], 'Екатеринбург, Тестовая, д. 15к2, кв. 90');
+    same($point['phone'], '79995552323');
+    same($point['emailRequired'], true);
+    same($point['eta'], 'до 08.01.2030');
+    same(end(Api::$calls), ['/v2/delivery/checkout', [
+        'buyer_phone'=>'79995552323', 'delivery_schema'=>'MIX',
+        'delivery_type'=>['courier'=>['coordinates'=>$destination['coordinates']]],
+        'items'=>[['offer_id'=>'sku-101', 'quantity'=>2]],
+    ]]);
+    $courier->calculate($shipment);
+    $post('clear', ['point'=>$withoutApartment['id']]);
+    same($post('restore'), $picked);
+    $confirmed = $_SESSION;
+    Context::$post = ['CHESTNOV_OZON_POINT'=>$id];
+    $post('clear', ['point'=>$id, 'phone'=>'']);
+    same($post('restore'), ['point'=>null]);
+    refused($event);
+    $_SESSION = $confirmed;
+    foreach (['42', $withoutApartment['id'], [$id], ''] as $wrong) {
+        Context::$post = ['CHESTNOV_OZON_POINT'=>$wrong];
+        refused($event);
+    }
+    Context::$post = ['order'=>['CHESTNOV_OZON_POINT'=>$id]];
+    Manager::$row['CONFIG']['MAIN']['KIND'] = 'pickup';
+    refused($event);
+    Manager::$row['CONFIG'] = $connection;
+    foreach (['PHONE'=>'79995550000', 'LOCATION'=>'VLG', 'EMAIL'=>''] as $code=>$wrong) {
+        $was = $order->props[$code]->value;
+        $order->props[$code]->value = $wrong;
+        refused($event);
+        $order->props[$code]->value = $was;
+    }
+    $shipment->quantity = 3;
+    refused($event);
+    $shipment->quantity = 2;
+    same($order->props['DELIVERY_ADDRESS']->value, 'улица покупателя');
+    $order->props['DELIVERY_ADDRESS']->value = 'Подмена адреса в форме';
+    $before = count(Api::$calls);
+    same(Checkout::beforeSave($event), null);
+    same($order->props['DELIVERY_ADDRESS']->value, $point['address']);
+    same(Shipments::find(903), null);
+    $order->id = 902;
+    $shipment->id = 903;
+    Checkout::afterSave($event);
+    $savedCourier = Shipments::find(903);
+    same($savedCourier['ORDER_ID'], 902);
+    same($savedCourier['POINT_ID'], $id);
+    same($savedCourier['ADDRESS'], $point['address']);
+    same($savedCourier['STATE'], 'READY');
+    same(Courier::fromRow($savedCourier), $destination);
+    same(Shipments::find(901), $link);
+    same(count(Api::$calls), $before);
+    same(Application::$locks, []);
+    same(\CEventLog::$events, []);
+    blocked('restore');
+    echo "OK: ПВЗ и курьер Seller, расчёт, сессия, подмена, адрес и координаты, сохранение и привязка к отгрузке.\n";
 }

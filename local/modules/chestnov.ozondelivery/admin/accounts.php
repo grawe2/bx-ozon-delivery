@@ -9,6 +9,8 @@ use Bitrix\Main\Context;
 use Bitrix\Main\Loader;
 use Chestnov\OzonDelivery\Accounts;
 use Chestnov\OzonDelivery\BusinessPoints;
+use Chestnov\OzonDelivery\Legacy;
+use Chestnov\OzonDelivery\StatusMap;
 use Chestnov\OzonDelivery\StatusSync;
 use Chestnov\OzonDelivery\Audit;
 use Bitrix\Main\Config\Option;
@@ -34,6 +36,20 @@ $userId = (int)$USER->GetID();
 $h = static fn($value): string => htmlspecialcharsbx((string)$value);
 $scalar = static fn($value): string => is_string($value) ? trim($value) : '';
 $id = max(0, (int)$scalar($request->getQuery('edit')));
+$view = $scalar($request->getQuery('view'));
+if (!in_array($view, ['matrix','legacy'], true)) {
+    $view = 'list';
+}
+$query = mb_substr($scalar($request->getQuery('q')), 0, 100);
+$sort = $scalar($request->getQuery('sort'));
+$direction = $scalar($request->getQuery('direction'));
+$page = max(1, (int)$scalar($request->getQuery('page')));
+$catalogPage = max(1, (int)$scalar($request->getQuery('catalog_page')));
+$listUrl = static function (array $changes = []) use ($base, &$view, &$query, &$sort, &$direction, &$page, &$catalogPage): string {
+    $params = $changes + ['view'=>$view, 'q'=>$query, 'sort'=>$sort, 'direction'=>$direction,
+        'page'=>$page, 'catalog_page'=>$catalogPage];
+    return $base . '&' . http_build_query($params, '', '&', PHP_QUERY_RFC3986);
+};
 $callback = $request->getQuery('state') !== null || $request->getQuery('code') !== null || $request->getQuery('error') !== null;
 $agent = '\\' . StatusSync::class . '::agent();';
 $installed = (bool)CAgent::GetList([], ['MODULE_ID'=>Audit::MODULE, 'NAME'=>$agent])->Fetch();
@@ -59,9 +75,16 @@ if ($ids) {
     while ($prop = $props->fetch()) {
         if (isset($catalogs[$prop['IBLOCK_ID']])) {
             $catalogs[$prop['IBLOCK_ID']]['choices'][(int)$prop['ID']] = $prop['NAME'] . ' [' . $prop['CODE'] . ', #' . $prop['ID'] . ']';
+            if ($prop['CODE'] !== null && $prop['CODE'] !== '') {
+                $catalogs[$prop['IBLOCK_ID']]['codes'][$prop['CODE']][] = (int)$prop['ID'];
+            }
         }
     }
 }
+// Stay below the usual PHP limit of 1,000 submitted variables, including large SKU catalogs.
+$catalogPages = max(1, (int)ceil(count($catalogs) / 40));
+$catalogPage = min($catalogPage, $catalogPages);
+$matrixCatalogs = array_slice($catalogs, ($catalogPage - 1) * 40, 40, true);
 
 if ($request->isPost() || $callback) {
     $message = '';
@@ -77,6 +100,26 @@ if ($request->isPost() || $callback) {
             $id = (int)$scalar($request->getPost('account_id'));
             $action = $scalar($request->getPost('operation'));
             switch ($action) {
+                case 'status_map':
+                    StatusMap::save($request->getPost('status_map'));
+                    $message = 'Соответствия статусов сохранены.';
+                    break;
+                case 'matrix':
+                    if ($view !== 'matrix' || $request->getPost('confirm') !== 'Y') {
+                        throw new RuntimeException('Подтвердите изменения сопоставлений.');
+                    }
+                    $current = Accounts::page($query, $sort, $direction, $page, true);
+                    $count = Accounts::saveMatrix($current['accounts'], $matrixCatalogs,
+                        $request->getPost('mapping'), $request->getPost('version'), $request->getPost('common'));
+                    $message = 'Изменено привязок — ' . $count . '.';
+                    Audit::write('CATALOG_MAPPING', 0, 0);
+                    break;
+                case 'legacy':
+                    $count = Legacy::apply($catalogs, $scalar($request->getPost('preview')), $userId,
+                        $request->getPost('confirm') === 'Y');
+                    $message = 'Добавлено привязок из MAXYSS — ' . $count . '.';
+                    Audit::write('LEGACY_MAPPING', 0, 0);
+                    break;
                 case 'maintenance':
                     if (!$installed && !CAgent::AddAgent($agent, Audit::MODULE, 'N', 300)) {
                         throw new RuntimeException('Не удалось подключить проверку статусов. Проверьте агентов Битрикса.');
@@ -104,12 +147,14 @@ if ($request->isPost() || $callback) {
                         $id, $scalar($request->getPost('seller_id')), $scalar($request->getPost('name')),
                         $scalar($request->getPost('client_id')), $scalar($request->getPost('client_secret')),
                         $mapping, $scalar($request->getPost('mode')),
-                        (int)filter_var($request->getPost('method_id'), FILTER_VALIDATE_INT)
+                        (int)filter_var($request->getPost('method_id'), FILTER_VALIDATE_INT),
+                        $id ? $scalar($request->getPost('mapping_version')) : null
                     );
                     $message = 'Кабинет сохранён.';
                     break;
                 case 'authorize':
-                    header('Location: ' . Accounts::beginAuthorization($id, $userId), true, 303);
+                    $extendedFbs = $request->getPost('extended_fbs') === 'Y';
+                    header('Location: ' . Accounts::beginAuthorization($id, $userId, $extendedFbs), true, 303);
                     exit;
                 case 'refresh':
                     Accounts::accessToken($id, null, true);
@@ -142,14 +187,21 @@ if ($request->isPost() || $callback) {
         $message = get_class($e) === RuntimeException::class ? $e->getMessage() : 'Не удалось обработать запрос. Проверьте конфигурацию модуля.';
     }
     $session->set($flashKey, [$message, $error]);
-    header('Location: ' . $base . ($id > 0 ? '&edit=' . $id : ''), true, 303);
+    $destination = $view === 'list' ? $base . ($id > 0 ? '&edit=' . $id : '') : $listUrl();
+    header('Location: ' . $destination, true, 303);
     exit;
 }
 
 $notice = $session->get($flashKey);
 $session->remove($flashKey);
-$accounts = Accounts::all();
-$record = $accounts[$id] ?? [];
+$record = [];
+if ($view === 'list' && $id) {
+    try {
+        $record = Accounts::get($id);
+    } catch (RuntimeException $e) {
+        $notice = ['Кабинет не найден. Обновите список.', true];
+    }
+}
 $id = (int)($record['ID'] ?? 0);
 $mode = $record['MODE'] ?? ($request->getQuery('mode') === 'business' ? 'business' : 'seller');
 $modes = ['seller' => 'Ozon Seller (FBO/FBS)', 'business' => 'Ozon Доставка для бизнеса'];
@@ -158,12 +210,13 @@ require $_SERVER['DOCUMENT_ROOT'] . '/bitrix/modules/main/include/prolog_admin_a
 if (is_array($notice)) {
     CAdminMessage::ShowMessage(['TYPE' => $notice[1] ? 'ERROR' : 'OK', 'MESSAGE' => $h($notice[0]), 'HTML' => false]);
 }
+require __DIR__.'/statusmap.php';
 ?>
 <details <?= $installed ? '' : 'open' ?>>
     <summary>Проверка отправлений и журнал · <?= $installed ? 'агент зарегистрирован' : 'подключите агент' ?></summary>
     <form method="post" action="<?=$h($base)?>">
         <?=bitrix_sessid_post()?>
-        <p>Агент проверяет статусы доставки для бизнеса и ожидающие отмены Seller. Интервал между запусками — 5 минут.</p>
+        <p>Агент проверяет отправления для бизнеса, отправления Seller по схемам FBO и FBS и запросы отмены. Интервал между запусками — 5 минут.</p>
         <p>Запросы на изменение и ошибки попадают в
             <a href="/bitrix/admin/event_log.php?lang=<?=$h(LANGUAGE_ID)?>">журнал событий Битрикса</a>.
             Модуль — chestnov.ozondelivery. Тела запросов и ответов не записываются.</p>
@@ -172,40 +225,26 @@ if (is_array($notice)) {
         <p><button class="adm-btn" type="submit" name="operation" value="maintenance"><?= $installed ? 'Сохранить настройки' : 'Зарегистрировать агент и сохранить' ?></button></p>
     </form>
 </details>
-<div class="adm-list-table-wrap">
-<table class="adm-list-table">
-    <thead><tr class="adm-list-table-header">
-        <?php foreach (['Кабинет', 'Seller ID', 'Подключение', 'Доступ', 'Привязано инфоблоков'] as $title): ?>
-            <td class="adm-list-table-cell"><?=$h($title)?></td>
-        <?php endforeach; ?>
-    </tr></thead>
-    <tbody>
-    <?php foreach ($accounts as $account): ?>
-        <tr class="adm-list-table-row">
-            <td class="adm-list-table-cell"><a href="<?=$h($base)?>&amp;edit=<?=$account['ID']?>"><?=$h($account['NAME'])?></a></td>
-            <td class="adm-list-table-cell"><?=$h($account['SELLER_ID'])?></td>
-            <td class="adm-list-table-cell"><?=$h($modes[$account['MODE']])?></td>
-            <td class="adm-list-table-cell"><?php
-                if (!$account['EXPIRES_AT']) {
-                    echo 'Токен ещё не получен';
-                } elseif ($account['EXPIRES_AT'] > time()) {
-                    echo 'До ' . $h(date('d.m.Y H:i', $account['EXPIRES_AT']));
-                } else {
-                    echo 'Обновление при следующем запросе';
-                }
-            ?></td>
-            <td class="adm-list-table-cell"><?= $account['MODE'] === 'business' ? '—' : count($account['MAPPING']) ?></td>
-        </tr>
-    <?php endforeach; ?>
-    </tbody>
-</table>
-</div>
+<p>
+    <a class="adm-btn" href="<?=$h($base)?>">Кабинеты</a>
+    <a class="adm-btn" href="<?=$h($base)?>&amp;view=matrix">Сопоставить каталоги Seller</a>
+    <a class="adm-btn" href="<?=$h($base)?>&amp;view=legacy">Перенести привязки из MAXYSS</a>
+</p>
+<p>Для отслеживания Seller повторно авторизуйте кабинет с правами чтения отправлений.</p>
+<?php
+if ($view === 'legacy') {
+    require __DIR__.'/legacy.php';
+} else {
+    require __DIR__.'/accountlist.php';
+}
+if ($view === 'list'): ?>
 <p>
     <?php foreach ($modes as $key => $title): ?>
-        <a class="adm-btn" href="<?=$h($base)?>&amp;mode=<?=$h($key)?>">Добавить <?=$h($title)?></a>
+        <a class="adm-btn" href="<?=$h($base)?>&amp;mode=<?=$h($key)?>#oz-account">Добавить <?=$h($title)?></a>
     <?php endforeach; ?>
 </p>
-<h2><?=$h($record['NAME'] ?? 'Новый кабинет')?> · <?=$h($modes[$mode])?></h2>
+<?php if ($id || !$total || isset($modes[$scalar($request->getQuery('mode'))])): ?>
+<h2 id="oz-account"><?=$h($record['NAME'] ?? 'Новый кабинет')?> · <?=$h($modes[$mode])?></h2>
 <?php if ($mode === 'seller'): ?>
     <p>В частном приложении Ozon укажите обратный адрес в точности как здесь.</p>
     <p><code><?php try { echo $h(Accounts::callback()); } catch (RuntimeException $e) { echo $h($e->getMessage()); } ?></code></p>
@@ -218,6 +257,12 @@ if (is_array($notice)) {
         <?=bitrix_sessid_post()?>
         <input type="hidden" name="account_id" value="<?=$id?>">
         <?php if ($mode === 'seller'): ?>
+            <details>
+                <summary>Права на отправления FBS</summary>
+                <p>По умолчанию запрашивается только чтение FBS. Если для метода /v4/posting/fbs/list кабинет требует расширенных прав, сверьте настройки приложения в Ozon.</p>
+                <label><input type="checkbox" name="extended_fbs" value="Y" autocomplete="off">
+                    Запросить расширенный доступ seller-api.posting-fbs при этой авторизации. Он может разрешать изменение отправлений FBS.</label>
+            </details>
             <button type="submit" class="adm-btn" name="operation" value="authorize">Авторизовать в Ozon</button>
         <?php endif; ?>
         <?php if ($mode === 'business' || $record['EXPIRES_AT']): ?>
@@ -233,6 +278,9 @@ if (is_array($notice)) {
     <?=bitrix_sessid_post()?>
     <input type="hidden" name="operation" value="save">
     <input type="hidden" name="account_id" value="<?=$id?>">
+    <?php if ($id): ?>
+        <input type="hidden" name="mapping_version" value="<?=$h(Accounts::mappingVersion($record))?>">
+    <?php endif; ?>
     <input type="hidden" name="mode" value="<?=$h($mode)?>">
     <table class="adm-detail-content-table edit-table">
         <tr><td><label for="oz-name">Название</label></td><td><input id="oz-name" type="text" name="name" required maxlength="150" size="42" value="<?=$h($record['NAME'] ?? '')?>"></td></tr>
@@ -268,5 +316,7 @@ if (is_array($notice)) {
         <p><label><input type="checkbox" name="confirm" value="Y" required> Удалить из Битрикса кабинет и сохранённые ключи</label>
             <button class="adm-btn" name="operation" value="delete" type="submit">Удалить кабинет</button></p>
     </form>
+<?php endif; ?>
+<?php endif; ?>
 <?php endif; ?>
 <?php require $_SERVER['DOCUMENT_ROOT'] . '/bitrix/modules/main/include/epilog_admin.php'; ?>

@@ -135,6 +135,7 @@ async function run(browser) {
                 return reply(route, fragment('<h3>Проверьте получателя</h3>' + createForm));
             }
             if (fields.operation === 'label') {
+                if (posts.filter(item => item === 'label').length === 2) assert.equal(fields.posting, 'BOX/002');
                 return route.fulfill({status: 200, contentType: 'application/pdf', body: '%PDF-1.4\n%%EOF'});
             }
             if (fields.operation === 'sync') return route.abort('failed');
@@ -149,7 +150,9 @@ async function run(browser) {
                 return reply(route, fragment('<p role="alert">Проверьте адрес ПВЗ</p>' + createForm));
             }
             return reply(route, fragment('<p role="status">Заказ Ozon №TEST-001</p>' +
-                action('label', 'Скачать этикетку PDF') + action('sync', 'Записать номер в отгрузку'))
+                action('label', 'Скачать этикетку PDF') +
+                action('label', 'Этикетка второй посылки').replace('</form>', '<input type="hidden" name="posting" value="BOX/002"></form>') +
+                action('sync', 'Записать номер в отгрузку'))
                 .replace('data-order-id="8"', 'data-order-id="8" data-updated="Y" data-shipment-id="11"'));
         } catch (e) {
             errors.push(e.message);
@@ -228,12 +231,15 @@ async function run(browser) {
     const download = page.waitForEvent('download', {timeout: 5000});
     await dialog.getByRole('button', {name: 'Скачать этикетку PDF'}).click();
     assert.equal((await download).suggestedFilename(), 'ozon-11.pdf');
+    const second = page.waitForEvent('download', {timeout: 5000});
+    await dialog.getByRole('button', {name: 'Этикетка второй посылки'}).click();
+    assert.equal((await second).suggestedFilename(), 'ozon-11-BOX_002.pdf');
     assert(await dialog.getByText('Заказ Ozon №TEST-001').isVisible());
     await dialog.getByRole('button', {name: 'Записать номер в отгрузку'}).click();
     await dialog.getByRole('alert').filter({hasText: 'Нет подтверждения операции'}).waitFor();
     await dialog.getByRole('button', {name: 'Загрузить текущее состояние'}).click();
     await dialog.getByRole('button', {name: 'Проверить отправление'}).waitFor();
-    assert.deepEqual(posts, ['preview', 'create', 'create', 'label', 'sync'], 'После обрыва допустим только GET');
+    assert.deepEqual(posts, ['preview', 'create', 'create', 'label', 'label', 'sync'], 'После обрыва допустим только GET');
     for (const [operation, caption] of [['pick_save', 'Сохранить ПВЗ'], ['recover', 'Привязать номер']]) {
         writing = new Promise(resolve => { finishWrite = resolve; });
         try {

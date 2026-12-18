@@ -48,9 +48,15 @@ namespace Bitrix\Main\Web {
         public static array $requests = [];
         private array $headers = [];
         private int $status;
+        private mixed $trace = null;
         public function __construct(private array $options) {}
         public function setHeader($name, $value): void { $this->headers[$name] = $value; }
         public function getStatus(): int { return $this->status; }
+        public function getHeaders(): self { return $this; }
+        public function get(string $name): mixed
+        {
+            return $name === 'x-o3-trace-id' ? $this->trace : 'NOT_FOR_CLIENT';
+        }
         public function post($url, $body): string|false
         {
             if (!$this->options['socketTimeout'] || !$this->options['streamTimeout'] || $this->options['privateIp']
@@ -58,7 +64,9 @@ namespace Bitrix\Main\Web {
                 throw new \LogicException('Unsafe or unplanned request.');
             }
             self::$requests[] = [$url, json_decode($body, true), $this->headers];
-            [$this->status, $response] = array_shift(self::$replies);
+            $reply = array_shift(self::$replies);
+            [$this->status, $response] = $reply;
+            $this->trace = $reply[2] ?? null;
             return is_array($response) ? json_encode($response) : $response;
         }
     }
@@ -103,6 +111,7 @@ namespace Chestnov\OzonDelivery {
         public static function reset(int $id): void { self::$reset = $id; }
     }
 
+    require __DIR__ . '/../lib/apidiagnostic.php';
     require __DIR__ . '/../lib/audit.php';
     require __DIR__ . '/../lib/api.php';
     require __DIR__ . '/../lib/accounts.php';
@@ -110,15 +119,17 @@ namespace Chestnov\OzonDelivery {
     {
         if (!$ok) throw new \LogicException($test);
     }
-    function fails(callable $fn, string $expected): void
+    function fails(callable $fn, string $expected, ?int $status = null): string
     {
         try {
             $fn();
         } catch (\RuntimeException $e) {
+            check(get_class($e) === \RuntimeException::class, 'Unexpected exception type');
+            check($status === null || $status === $e->getCode(), 'HTTP status changed');
             check(str_contains($e->getMessage(), $expected), 'Incorrect error: ' . $expected);
             check(!str_contains($e->getMessage(), 'NOT_FOR_CLIENT'), 'Response body leak');
             check(!Application::getConnection()->locked, 'Leaked lock');
-            return;
+            return $e->getMessage();
         }
         throw new \LogicException('Missing exception: ' . $expected);
     }
@@ -145,12 +156,14 @@ namespace Chestnov\OzonDelivery {
     fails(fn() => Api::post(2, '/v1/order/create', []), 'UUID');
     fails(fn() => Accounts::accessToken(1), 'Авторизуйте');
     check(!HttpClient::$requests, 'Unnecessary request');
+    parse_str(parse_url(Accounts::beginAuthorization(1, 11, true), PHP_URL_QUERY), $explicit);
+    check($explicit['scope'] === 'seller-api.ozon-logistics seller-api.posting-fbo seller-api.posting-fbs', 'Explicit extended FBS authorization');
     $auth = Accounts::beginAuthorization(1, 11);
     parse_str(parse_url($auth, PHP_URL_QUERY), $params);
     $state = $params['state'];
     check(!str_contains($auth, 'NOT_FOR_CLIENT') && $params['access_type'] === 'offline', 'Authorization URL');
     check($params['redirect_uri'] === 'https://ozon.example.com' . Accounts::ADMIN_PATH, 'Canonical redirect');
-    check($params['scope'] === 'seller-api.ozon-logistics', 'Only ask for seller delivery scope');
+    check($params['scope'] === 'seller-api.ozon-logistics seller-api.posting-fbo seller-api.posting-fbs-read-only', 'Delivery and tracking scopes');
     fails(fn() => Accounts::finishAuthorization(11, 'wrong', 'c'), 'устарел');
     fails(fn() => Accounts::finishAuthorization(12, $state, 'c'), 'устарел');
     HttpClient::$replies[] = [200, ['access_token' => token('222'), 'refresh_token' => 'r', 'expires_in' => 3600]];
@@ -195,9 +208,40 @@ namespace Chestnov\OzonDelivery {
         Accounts::accessToken(2, null, true);
         check(Accounts::get(2)['EXPIRES_AT'] >= $minimum, 'Long relative TTL');
     }
+    $trace = '3bde27fa65d74ce0b7ad08ce3c229a15';
+    HttpClient::$replies[] = [422, ['error'=>['code'=>'PostingIncorrectState','message'=>'NOT_FOR_CLIENT']], $trace];
+    $message = fails(fn()=>Api::post(2, '/v1/posting/approve', ['posting_number'=>'NOT_FOR_CLIENT']), 'статус', 422);
+    check(str_contains($message, 'POST /v1/posting/approve · HTTP 422') && str_contains($message, 'PostingIncorrectState')
+        && str_contains($message, 'x-o3-trace-id '.$trace), 'method, allowed code and support trace');
+    $entry = end(\CEventLog::$events)['DESCRIPTION'];
+    check(str_contains($entry, $trace) && str_contains($entry, 'PostingIncorrectState')
+        && str_contains($entry, 'HTTP_422'), 'safe audit details');
+    foreach (['+70000000000', '1234567890123456', 'NOT_FOR_CLIENT', $trace."\r\nx-secret: NOT_FOR_CLIENT",
+        str_repeat('a', 65), [$trace], 'not-a-uuid', $trace.', '.$trace] as $unsafe) {
+        HttpClient::$replies[] = [400, ['code'=>'UNKNOWN_CODE', 'message'=>'OUT_OF_STOCK NOT_FOR_CLIENT',
+            'details'=>['phone'=>'+70000000000'], 'error'=>['code'=>['NOT_FOR_CLIENT']]], $unsafe];
+        $message = fails(fn()=>Api::post(1, '/v2/delivery/checkout', []), 'параметры запроса', 400);
+        $entry = end(\CEventLog::$events)['DESCRIPTION'];
+        foreach (['x-o3-trace-id', 'UNKNOWN_CODE', 'OUT_OF_STOCK', 'NOT_FOR_CLIENT', '+70000000000'] as $value) {
+            check(!str_contains($message.$entry, $value), 'untrusted code, trace or message leaked');
+        }
+    }
+    HttpClient::$replies[] = [200, ['error'=>'INVALID_WEIGHT', 'message'=>'NOT_FOR_CLIENT'], 'abcd0123456789ef'];
+    fails(fn()=>Api::post(1, '/v2/delivery/checkout', []), 'вес товаров', 0);
+    HttpClient::$replies[] = [400, ['error'=>'invalid_grant','error_description'=>'NOT_FOR_CLIENT'], $trace];
+    $message = fails(fn()=>Accounts::accessToken(1, null, true), 'Авторизуйте кабинет', 400);
+    check(str_contains($message, 'POST /oauth/token') && str_contains($message, 'invalid_grant'), 'OAuth diagnostics');
+    HttpClient::$replies = [
+        [401, ['error'=>'invalid_client'], $trace],
+        [200, ['access_token'=>token('111'),'refresh_token'=>'mock','expires_in'=>3600]],
+        [403, ['message'=>'NOT_FOR_CLIENT']],
+    ];
+    $message = fails(fn()=>Api::post(1, '/v3/posting/fbo/list', []), 'авторизацию', 403);
+    check(!str_contains($message.end(\CEventLog::$events)['DESCRIPTION'], $trace), 'trace belongs to pre-refresh attempt');
+    check(!HttpClient::$replies && !str_contains(json_encode(\CEventLog::$events), 'NOT_FOR_CLIENT'), 'unexpected replay or audit leak');
     Accounts::save(2, '222', 'Updated', $uuid, '', [], 'business', 15);
     check(BusinessPoints::$reset === 2, 'Reset business points when method changed');
     AccountTable::$rows[2]['CREDENTIALS'] = AccountTable::$rows[1]['CREDENTIALS'];
     fails(fn() => Accounts::accessToken(2), 'ключ шифрования');
-    echo "OK accounts: OAuth state, encryption, grant isolation, mapping, refresh, request policy, PDF\n";
+    echo "OK accounts: OAuth state, encryption, grant isolation, mapping, refresh, request policy, PDF, safe diagnostics\n";
 }
