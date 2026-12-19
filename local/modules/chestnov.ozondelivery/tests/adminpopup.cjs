@@ -71,13 +71,30 @@ async function run(browser) {
     const draftPosts = [];
     const writes = action('pick_save', 'Сохранить ПВЗ') + action('recover', 'Привязать номер');
 
+    function renderPhp(query, post, ajax) {
+        const input = JSON.stringify({query, post, ids: [11, 12, 13, 17], ajax, admin: true});
+        const result = spawnSync(process.env.PHP_BINARY || 'php', [path.join(__dirname, 'adminpopup.php'), '--request'],
+            {input, encoding: 'utf8', windowsHide: true});
+        assert.equal(result.status, 0, String(result.error || result.stderr));
+        assert.equal(JSON.parse(result.stderr)[0], 200);
+        return result.stdout;
+    }
+
     await context.route('**/*', async route => {
         const req = route.request();
         const url = new URL(req.url());
         const get = key => url.searchParams.get(key);
         try {
             assert.equal(url.origin, origin);
+            if (url.pathname === '/local/modules/chestnov.ozondelivery/assets/admin-orders.js'
+                || url.pathname === '/local/modules/chestnov.ozondelivery/assets/admin-orders.css') {
+                return route.fulfill({path: path.join(__dirname, '../assets', path.basename(url.pathname))});
+            }
             if (req.isNavigationRequest()) {
+                if (usePhp && url.pathname === routePath && get('shipment_id') === '17' && !get('popup')) {
+                    const post = req.method() === 'POST' ? await postFields(req) : {};
+                    return reply(route, html(renderPhp(Object.fromEntries(url.searchParams), post, false)));
+                }
                 assert.equal(req.method(), 'GET', 'Форма карточки не должна отправляться');
                 if (url.pathname === create || (url.pathname === edit && !Number(get('ID')))) return reply(route, newCard());
                 if ([view, edit].includes(url.pathname)) {
@@ -106,12 +123,7 @@ async function run(browser) {
                     assert(!('COMMENTS' in post || 'CHESTNOV_OZON_MANUAL' in post));
                     draftPosts.push(post.point_id);
                 }
-                const input = JSON.stringify({query, post, ids: [11, 12, 13], ajax: true, admin: true});
-                const result = spawnSync(process.env.PHP_BINARY || 'php', [path.join(__dirname, 'adminpopup.php'), '--request'],
-                    {input, encoding: 'utf8', windowsHide: true});
-                assert.equal(result.status, 0, String(result.error || result.stderr));
-                assert.equal(JSON.parse(result.stderr)[0], 200);
-                return reply(route, result.stdout);
+                return reply(route, renderPhp(query, post, true));
             }
             const shipment = get('shipment_id');
             if (req.method() === 'GET') {
@@ -280,6 +292,39 @@ async function run(browser) {
     await dialog.getByRole('checkbox').check();
     await dialog.getByRole('button', {name: 'Отменить в Ozon'}).click();
     await dialog.getByRole('button', {name: 'Проверить статус отмены'}).waitFor();
+    await dialog.getByRole('link', {name: /Отгрузки заказа/}).click();
+    await dialog.getByRole('link', {name: /Вперёд/}).click();
+    await dialog.getByRole('link', {name: /№17/}).click();
+    const courier = dialog.locator('[data-ozon-courier]');
+    const field = name => courier.locator('[name="' + name + '"]');
+    const locate = courier.getByRole('button', {name: 'Найти координаты в Яндексе'});
+    await field('city').fill('Москва');
+    await field('street').fill('Тестовая');
+    await field('house_number').fill('15');
+    await field('apartment').fill('90');
+    await locate.click();
+    await courier.locator('[data-geocode-result]').waitFor();
+    assert.equal(await field('latitude').inputValue(), '55.751');
+    assert.equal(await field('longitude').inputValue(), '37.612');
+    assert.equal(await field('apartment').inputValue(), '90');
+    assert.equal(await field('point_id').count(), 1);
+    assert.equal(await courier.locator('sample,script').count(), 0);
+    assert(await dialog.evaluate(el => el.scrollWidth <= el.clientWidth && el.getBoundingClientRect().width <= innerWidth));
+    await field('house_number').fill('16');
+    assert.equal(await field('latitude').inputValue(), '');
+    assert.equal(await field('longitude').inputValue(), '');
+    assert.equal(await field('point_id').count(), 0);
+    assert.equal(await courier.locator('[data-geocode-result]').count(), 0);
+    await field('house_number').fill('15');
+    await locate.click();
+    await courier.locator('[data-geocode-result]').waitFor();
+    await field('latitude').fill('55.75');
+    assert.equal(await field('longitude').inputValue(), '37.612');
+    assert.equal(await field('point_id').count(), 0);
+    assert.equal(await courier.locator('[data-geocode-result]').count(), 0);
+    await courier.getByRole('button', {name: 'Проверить доставку курьером'}).click();
+    await courier.getByRole('button', {name: 'Сохранить адрес'}).waitFor();
+    assert.equal(await courier.getByRole('checkbox').isChecked(), false);
     await dialog.getByRole('button', {name: 'Закрыть', exact: true}).click();
     assert.equal(page.url(), origin + viewUrl);
 
@@ -343,8 +388,23 @@ async function run(browser) {
     await page.getByRole('link', {name: 'Открыть вне карточки'}).click();
     await page.getByRole('heading', {name: 'Отгрузка 11'}).waitFor();
     assert.equal(await dialog.count(), 0);
+
+    // Проверяем обработчики из обычного <script defer> на самостоятельной странице после POST.
+    await page.goto(origin + standalone + '&order_id=8&shipment_id=17');
+    const standaloneField = name => page.locator('[data-ozon-courier] [name="' + name + '"]');
+    await standaloneField('city').fill('Москва');
+    await standaloneField('street').fill('Тестовая');
+    await standaloneField('house_number').fill('15');
+    await page.getByRole('button', {name:'Найти координаты в Яндексе'}).click();
+    await page.locator('[data-geocode-result]').waitFor();
+    assert.equal(await standaloneField('latitude').inputValue(), '55.751');
+    await standaloneField('street').fill('Новая улица');
+    assert.equal(await standaloneField('latitude').inputValue(), '');
+    assert.equal(await standaloneField('longitude').inputValue(), '');
+    assert.equal(await standaloneField('point_id').count(), 0);
+    assert.equal(await page.locator('[data-geocode-result]').count(), 0);
     assert.deepEqual(errors, []);
-    console.log('OK: новый заказ, поиск, выбор, замена и сброс ПВЗ, сохранение, привязка номера, просмотр, редактирование, пагинация, защита от дубля, PDF, обрыв связи и отдельный раздел.');
+    console.log('OK: адрес курьера и сброс координат, новый заказ, поиск, выбор, замена и сброс ПВЗ, сохранение, привязка номера, просмотр, редактирование, пагинация, защита от дубля, PDF, обрыв связи и отдельный раздел.');
 }
 
 (async () => {

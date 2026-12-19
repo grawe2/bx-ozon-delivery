@@ -12,6 +12,7 @@ $matrix = $view === 'matrix';
 $titles = ['NAME'=>'Название', 'SELLER_ID'=>'Seller ID', 'ID'=>'Номер кабинета'];
 if (!$matrix) {
     $titles += ['MODE'=>'Тип подключения','EXPIRES_AT'=>'Срок доступа'];
+    $accessStates = Accounts::accessStates(array_merge(array_keys($accounts), [$id ?? 0]));
 }
 ?>
 <h2><?= $matrix ? 'Артикулы Ozon Seller по каталогам' : 'Подключения Ozon' ?></h2>
@@ -38,31 +39,58 @@ if (!$matrix) {
 <?php if (!$accounts): ?>
     <p><?= $query !== '' ? 'Проверьте название или Seller ID.' : ($matrix ? 'Сначала добавьте кабинет Seller.' : 'Добавьте первый кабинет.') ?></p>
 <?php elseif (!$matrix): ?>
-<div class="adm-list-table-wrap">
+<p>Срок показан по времени пользователя Битрикса на момент открытия страницы.
+    Наличие refresh-токена не гарантирует, что Ozon примет его.</p>
+<p>«Проверить подключение» проверяет чтение списков FBO и FBS у Seller или справочника ПВЗ у бизнеса.
+    Токен не обновляется. Права на создание заказов и другие операции проверка не подтверждает.</p>
+<div class="adm-list-table-wrap" style="overflow:auto">
     <table class="adm-list-table">
         <thead><tr class="adm-list-table-header">
-            <?php foreach (['Кабинет', 'Seller ID', 'Подключение', 'Доступ', 'Привязано инфоблоков'] as $title): ?>
+            <?php foreach (['Кабинет', 'Подключение', 'Токен доступа', 'Обновление', 'Инфоблоки', 'Действия'] as $title): ?>
                 <th scope="col" class="adm-list-table-cell"><?=$h($title)?></th>
             <?php endforeach; ?>
         </tr></thead>
         <tbody>
-        <?php foreach ($accounts as $account): ?>
+        <?php foreach ($accounts as $account):
+            $state = $accessStates[$account['ID']] ?? null;
+            $editUrl = $listUrl(['edit'=>$account['ID']]).'#oz-account';
+        ?>
             <tr class="adm-list-table-row">
                 <td class="adm-list-table-cell">#<?=$account['ID']?>
-                    <a href="<?=$h($listUrl(['edit'=>$account['ID']]))?>#oz-account"><?=$h($account['NAME'])?></a>
+                    <a href="<?=$h($editUrl)?>"><?=$h($account['NAME'])?></a>
+                    <br>Seller ID <?=$h($account['SELLER_ID'])?>
                 </td>
-                <td class="adm-list-table-cell"><?=$h($account['SELLER_ID'])?></td>
                 <td class="adm-list-table-cell"><?=$h($modes[$account['MODE']])?></td>
-                <td class="adm-list-table-cell"><?php
-                    if (!$account['EXPIRES_AT']) {
-                        echo 'Токен ещё не получен';
-                    } elseif ($account['EXPIRES_AT'] > time()) {
-                        echo 'До ' . $h(date('d.m.Y H:i', $account['EXPIRES_AT']));
-                    } else {
-                        echo 'Обновление при следующем запросе';
-                    }
-                ?></td>
+                <?php if (!$state): ?>
+                    <td class="adm-list-table-cell" colspan="4">Кабинет изменился. Обновите список.</td>
+                <?php else: ?>
+                <td class="adm-list-table-cell">
+                    <strong style="color:<?=$state['canCheck'] ? '#226833' : '#9a4112'?>"><?=$h($state['status'])?></strong>
+                    <?php if ($state['expires']): ?><br><?=$h($state['expires'])?><?php endif; ?>
+                    <?php if ($state['remaining']): ?><br>Осталось <?=$h($state['remaining'])?><?php endif; ?>
+                </td>
+                <td class="adm-list-table-cell"><?=$h($state['renewal'])?></td>
                 <td class="adm-list-table-cell"><?= $account['MODE'] === 'business' ? '—' : count($account['MAPPING']) ?></td>
+                <td class="adm-list-table-cell">
+                    <?php if ($state['canCheck'] || $state['canRenew']): ?>
+                        <form method="post" action="<?=$h($listUrl())?>">
+                            <?=bitrix_sessid_post()?>
+                            <input type="hidden" name="from_list" value="Y">
+                            <input type="hidden" name="account_id" value="<?=$account['ID']?>">
+                            <?php if ($state['canCheck']): ?>
+                                <button class="adm-btn" type="submit" name="operation" value="probe">Проверить подключение</button>
+                            <?php else: ?>
+                                <button class="adm-btn" type="submit" name="operation" value="refresh">
+                                    <?=$state['expires'] ? 'Обновить токен' : 'Получить токен'?>
+                                </button>
+                            <?php endif; ?>
+                        </form>
+                    <?php endif; ?>
+                    <?php if (!$state['canRenew']): ?>
+                        <a href="<?=$h($editUrl)?>"><?=$state['readable'] ? 'Авторизовать в Ozon' : 'Настроить кабинет'?></a>
+                    <?php endif; ?>
+                </td>
+                <?php endif; ?>
             </tr>
         <?php endforeach; ?>
         </tbody>

@@ -91,8 +91,41 @@
 .coz-head { padding: 8px 16px; border-bottom: 1px solid var(--coz-line); }
 .coz-title { font-size: 18px; }
 .coz-layout, .coz-panel, .coz-map { min-height: 0; min-width: 0; }
-.coz-layout { display: flex; flex: 1; }
-.coz-map { flex: 1; background: #edf4ff; }
+.coz-layout { position: relative; display: flex; flex: 1; }
+.coz-map { position: relative; flex: 1; background: #edf4ff; }
+.coz-viewport { position: absolute; inset: 0; z-index: 0; }
+.coz-map-card {
+    position: absolute;
+    z-index: 1;
+    bottom: 36px;
+    left: 50%;
+    transform: translateX(-50%);
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    width: min(390px, calc(100% - 24px));
+    max-height: min(calc(100% - 44px), max(180px, calc(50% - 48px)));
+    padding: 14px;
+    border-radius: 14px;
+    background: white;
+    box-shadow: 0 4px 24px #17243b38;
+}
+.coz-map-details, .coz-map-card .coz-status {
+    overflow: auto;
+    overscroll-behavior: contain;
+    padding-right: 36px;
+}
+.coz-map-details:empty, .coz-map-card .coz-status:empty { display: none; }
+.coz-map-card .coz-status { flex-shrink: 0; max-height: 64px; }
+.coz-map-card .coz-button { flex-shrink: 0; }
+.coz-map-card .coz-button:disabled { opacity: .6; cursor: wait; }
+.coz-map-card .coz-link {
+    position: absolute;
+    right: 3px;
+    top: 3px;
+    width: 42px;
+    font: 24px/1 system-ui, sans-serif;
+}
 .coz-panel {
     display: flex;
     flex: 1;
@@ -139,8 +172,22 @@
         border-radius: 0;
         padding-bottom: env(safe-area-inset-bottom, 0px);
     }
-    .coz-layout { flex-direction: column; }
-    .coz-map:not([hidden]) + .coz-panel { flex: 1.4; }
+    .coz-layout { --coz-map-height: 42%; flex-direction: column; }
+    .coz-map { flex: 0 0 var(--coz-map-height); }
+    .coz-map:not([hidden]) + .coz-panel { flex: 1; }
+    /* На телефоне сохраняем в поле зрения и метку, и карточку. */
+    .coz-map.coz-with-card { position: static; }
+    .coz-with-card .coz-viewport { bottom: auto; height: var(--coz-map-height); }
+    .coz-with-card + .coz-panel { visibility: hidden; }
+    .coz-map-card {
+        inset: var(--coz-map-height) 0 0;
+        width: auto;
+        max-height: none;
+        transform: none;
+        border-radius: 0;
+        box-shadow: 0 -3px 14px #17243b1a;
+    }
+    .coz-map-details { flex: 1; }
     .coz-panel { padding: 12px; gap: 6px; }
     .coz-item .coz-button { width: 100%; }
     .coz-actions { font-size: 14px; }

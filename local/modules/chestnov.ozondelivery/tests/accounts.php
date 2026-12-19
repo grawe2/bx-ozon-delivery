@@ -6,6 +6,7 @@ namespace {
     if (PHP_SAPI !== 'cli' || defined('B_PROLOG_INCLUDED')) {
         exit;
     }
+    function bitrix_sessid_post(): string { return '<input name="sessid" value="test">'; }
     final class CEventLog
     {
         public static array $events = [];
@@ -17,6 +18,15 @@ namespace Bitrix\Main\Config {
     final class Option
     {
         public static function get(string $module, string $key, string $default): string { return $default; }
+    }
+}
+
+namespace Bitrix\Main\Type {
+    final class DateTime
+    {
+        private function __construct(private int $timestamp) {}
+        public static function createFromTimestamp(int $value): self { return new self($value); }
+        public function toString(): string { return gmdate('d.m.Y H:i:s', $this->timestamp + 5 * 3600); }
     }
 }
 
@@ -79,6 +89,7 @@ namespace Chestnov\OzonDelivery {
     final class AccountTable
     {
         public static array $rows = [];
+        public static function getCount(array $filter): int { return count(self::$rows); }
         private function __construct(private array $items = [], private int $id = 0) {}
         public function fetch(): array|false { return array_shift($this->items) ?? false; }
         public function getId(): int { return $this->id; }
@@ -88,7 +99,8 @@ namespace Chestnov\OzonDelivery {
             $fields = array_flip($args['select']);
             $rows = self::$rows;
             foreach ($args['filter'] ?? [] as $field => $value) {
-                $rows = array_filter($rows, fn($row) => $row[substr($field, 1)] === $value);
+                $rows = array_filter($rows, fn($row) => $field === '@ID' ? in_array($row['ID'], $value, true)
+                    : $row[substr($field, 1)] === $value);
             }
             return new self(array_map(fn($row) => array_intersect_key($row, $fields), $rows));
         }
@@ -141,6 +153,10 @@ namespace Chestnov\OzonDelivery {
 
     putenv('CHESTNOV_OZON_HOST=ozon.example.com');
     putenv('CHESTNOV_OZON_KEY=' . bin2hex(random_bytes(32)));
+    $USER = new class {
+        public bool $admin = false;
+        public function IsAdmin(): bool { return $this->admin; }
+    };
     $uuid = '11111111-2222-4333-a444-555555555555';
     $seller = Accounts::save(0, '111', 'First', $uuid, 'NOT_FOR_CLIENT', [12 => 123, 13 => 'XML_ID'], 'seller', 0);
     $business = Accounts::save(0, '222', 'Second', $uuid, 'NOT_FOR_CLIENT', [5 => 'ID'], 'business', 9);
@@ -155,6 +171,14 @@ namespace Chestnov\OzonDelivery {
     fails(fn() => Api::post(2, '/v2/order/create', []), 'Неизвестный');
     fails(fn() => Api::post(2, '/v1/order/create', []), 'UUID');
     fails(fn() => Accounts::accessToken(1), 'Авторизуйте');
+    fails(fn() => Accounts::accessStates([1, 2]), 'администратор');
+    fails(fn() => Api::checkConnection(1), 'администратор');
+    $USER->admin = true;
+    $states = Accounts::accessStates([1, 2]);
+    check(!$states[1]['canRenew'] && !$states[1]['canCheck'] && $states[1]['status'] === 'Нужна авторизация', 'new Seller');
+    check($states[2]['canRenew'] && !$states[2]['canCheck'] && str_contains($states[2]['renewal'], 'не нужен'), 'new Business');
+    fails(fn()=>Api::checkConnection(1), 'действующий токен');
+    fails(fn()=>Api::checkConnection(2), 'действующий токен');
     check(!HttpClient::$requests, 'Unnecessary request');
     parse_str(parse_url(Accounts::beginAuthorization(1, 11, true), PHP_URL_QUERY), $explicit);
     check($explicit['scope'] === 'seller-api.ozon-logistics seller-api.posting-fbo seller-api.posting-fbs', 'Explicit extended FBS authorization');
@@ -169,10 +193,14 @@ namespace Chestnov\OzonDelivery {
     HttpClient::$replies[] = [200, ['access_token' => token('222'), 'refresh_token' => 'r', 'expires_in' => 3600]];
     fails(fn() => Accounts::finishAuthorization(11, $state, 'c'), 'другой кабинет');
     fails(fn() => Accounts::finishAuthorization(11, $state, 'c'), 'устарел');
-    parse_str(parse_url(Accounts::beginAuthorization(1, 11), PHP_URL_QUERY), $params);
+    $filters = ['q'=>'abc & def','page'=>3,'sort'=>'NAME','direction'=>'DESC'];
+    $oauth = Accounts::beginAuthorization(1, 11, false, $filters + ['redirect'=>'https://other.invalid']);
+    check(!str_contains($oauth, 'abc%20') && !str_contains($oauth, 'other.invalid'), 'private list context');
+    parse_str(parse_url($oauth, PHP_URL_QUERY), $params);
     $access = token('111');
     HttpClient::$replies[] = [200, ['access_token' => $access, 'refresh_token' => 'r', 'expires_in' => 3600]];
-    Accounts::finishAuthorization(11, $params['state'], 'new');
+    Accounts::finishAuthorization(11, $params['state'], 'new', $restored);
+    check($restored === $filters, 'OAuth restores only permitted filters');
     check(Accounts::accessToken(1) === $access, 'Access token persistence');
     check(!str_contains(json_encode(AccountTable::$rows), $access), 'Encrypted access token');
     $new = token('111');
@@ -239,9 +267,74 @@ namespace Chestnov\OzonDelivery {
     $message = fails(fn()=>Api::post(1, '/v3/posting/fbo/list', []), 'авторизацию', 403);
     check(!str_contains($message.end(\CEventLog::$events)['DESCRIPTION'], $trace), 'trace belongs to pre-refresh attempt');
     check(!HttpClient::$replies && !str_contains(json_encode(\CEventLog::$events), 'NOT_FOR_CLIENT'), 'unexpected replay or audit leak');
+    $states = Accounts::accessStates([1, 2]);
+    check($states[1]['renewal'] === 'Refresh-токен сохранён' && $states[1]['canCheck'] && $states[1]['canRenew'], 'Seller refresh status');
+    check($states[2]['canCheck'] && $states[2]['canRenew'] && str_contains($states[2]['remaining'], 'дн.'), 'active Business');
+    check($states[1]['expires'] === gmdate('d.m.Y H:i:s', AccountTable::$rows[1]['EXPIRES_AT'] + 18000), 'Bitrix user timezone');
+    check(!str_contains(json_encode($states), 'mock.') && !str_contains(json_encode($states), 'NOT_FOR_CLIENT'), 'metadata privacy');
+    $requests = count(HttpClient::$requests);
+    $original = AccountTable::$rows;
+    HttpClient::$replies = [
+        [200, ['postings'=>[], 'has_next'=>false]], [403, ['message'=>'NOT_FOR_CLIENT'], $trace],
+        [200, ['delivery_points'=>[['delivery_point_id'=>1, 'full_address'=>'NOT_FOR_CLIENT']]]],
+        [401, ['message'=>'NOT_FOR_CLIENT']], [200, ['postings'=>[['name'=>'NOT_FOR_CLIENT']], 'has_next'=>false]],
+        [429, 'NOT_FOR_CLIENT'], [200, ['invalid'=>'NOT_FOR_CLIENT']],
+    ];
+    $sellerChecks = Api::checkConnection(1);
+    check($sellerChecks[0]['ok'] && str_contains($sellerChecks[0]['message'], 'FBO · POST /v3/posting/fbo/list · HTTP 200'), 'FBO permission');
+    check(!$sellerChecks[1]['ok'] && str_contains($sellerChecks[1]['message'], 'FBS · POST /v4/posting/fbs/list · HTTP 403')
+        && str_contains($sellerChecks[1]['message'], $trace), 'FBS failure isolated');
+    $businessChecks = Api::checkConnection(2);
+    check(count($businessChecks) === 1 && $businessChecks[0]['ok'], 'Business probe');
+    $failure = Api::checkConnection(1);
+    check(!$failure[0]['ok'] && str_contains($failure[0]['message'], 'HTTP 401') && !$failure[1]['ok'], '401 and unexpected data');
+    check(str_contains(Api::checkConnection(2)[0]['message'], 'HTTP 429'), 'rate limits');
+    check(!Api::checkConnection(2)[0]['ok'], 'invalid Business shape');
+    check(!str_contains(json_encode([$businessChecks, $sellerChecks, $failure, \CEventLog::$events]), 'NOT_FOR_CLIENT'), 'probe privacy');
+    $probes = array_slice(HttpClient::$requests, $requests);
+    check(count($probes) === 7 && !HttpClient::$replies && AccountTable::$rows === $original, 'no renewals, retries or updates');
+    foreach ($probes as [$url,$data]) {
+        if ($url === 'https://api-delivery.ozon.ru/v1/delivery-point/list') {
+            check($data === ['pagination'=>['limit'=>1]], 'Business single read');
+            continue;
+        }
+        check(in_array($url, ['https://api-seller.ozon.ru/v3/posting/fbo/list','https://api-seller.ozon.ru/v4/posting/fbs/list'], true)
+            && $data['limit'] === 1 && $data['filter']['order_numbers'] === ['00000000-0000']
+            && strtotime($data['filter']['to']) - strtotime($data['filter']['since']) === 1, 'bounded synthetic Seller probe');
+    }
+    AccountTable::$rows[1]['EXPIRES_AT'] = time() + 45;
+    $soon = Accounts::accessStates([1])[1];
+    check($soon['status'] === 'Срок истекает' && str_contains($soon['remaining'], 'сек.'), 'seconds remaining');
+    AccountTable::$rows[1]['EXPIRES_AT'] = time() - 1;
+    $expired = Accounts::accessStates([1])[1];
+    check(!$expired['canCheck'] && $expired['canRenew'] && $expired['status'] === 'Срок истёк', 'expired Seller');
+    fails(fn()=>Api::checkConnection(1), 'действующий токен');
+    check(count(HttpClient::$requests) === $requests + 7, 'no HTTP for expired token');
+
+    define('B_PROLOG_INCLUDED', true);
+    $base = Accounts::ADMIN_PATH;
+    $listUrl = static fn($changes=[])=>$base.'&'.http_build_query($changes + ['page'=>1,'sort'=>'NAME','direction'=>'DESC']);
+    $h = static fn($value)=>htmlspecialchars((string)$value, ENT_QUOTES, 'UTF-8');
+    $query = '';
+    $view = 'list';
+    $sort = 'NAME';
+    $direction = 'DESC';
+    $page = 1;
+    $modes = ['business'=>'Business','seller'=>'Seller'];
+    ob_start();
+    require __DIR__.'/../admin/accountlist.php';
+    $html = ob_get_clean();
+    check(substr_count($html, 'name="sessid"') === 2 && substr_count($html, 'value="probe"') === 1
+        && substr_count($html, 'value="refresh"') === 1 && str_contains($html, 'Срок истёк')
+        && str_contains($html, 'action="'.$h($listUrl()).'"'), 'admin actions, filters and CSRF');
+    check(!str_contains($html, 'mock.') && !str_contains($html, 'NOT_FOR_CLIENT')
+        && !str_contains($html, $original[1]['CREDENTIALS']) && !str_contains($html, $uuid), 'no credential exposure');
+    check(count(HttpClient::$requests) === $requests + 7, 'listing never reaches Ozon');
+    AccountTable::$rows = $original;
     Accounts::save(2, '222', 'Updated', $uuid, '', [], 'business', 15);
     check(BusinessPoints::$reset === 2, 'Reset business points when method changed');
     AccountTable::$rows[2]['CREDENTIALS'] = AccountTable::$rows[1]['CREDENTIALS'];
     fails(fn() => Accounts::accessToken(2), 'ключ шифрования');
-    echo "OK accounts: OAuth state, encryption, grant isolation, mapping, refresh, request policy, PDF, safe diagnostics\n";
+    check(!Accounts::accessStates([2])[2]['readable'], 'broken credentials');
+    echo "OK accounts: OAuth, encryption, mapping, refresh, read-only probes, local expiry, PDF, safe diagnostics\n";
 }

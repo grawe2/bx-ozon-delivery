@@ -17,6 +17,7 @@ async function run(browser) {
     page.setDefaultTimeout(4500);
     const calls = [], errors = [];
     let saved = null, reject = false, dynamic = false, expectedCenter = [55.75, 37.6];
+    let clusters, delayPoint, delayPage;
     page.on('pageerror', err => errors.push(err.message));
     await page.route('**/*', async route => {
         const req = route.request();
@@ -58,11 +59,13 @@ async function run(browser) {
                 assert(+body.south < lat && +body.north > lat && +body.west < lon && +body.east > lon);
                 assert(Math.abs((+body.south + +body.north) / 2 - lat) < 0.00001);
                 assert(Math.abs((+body.west + +body.east) / 2 - lon) < 0.00001);
-                json.clusters = [{lat, lon, count: 21, ids: Array.from({length: 21}, (_, i) => String(i + 1))}];
+                json.clusters = clusters || [{lat, lon, count: 21, ids: Array.from({length: 21}, (_, i) => String(i + 1))}];
                 break;
             }
             case 'points':
                 assert(JSON.parse(body.ids).length <= 20);
+                if (body.ids === '["22"]' && delayPoint) await delayPoint;
+                if (delayPage && JSON.parse(body.ids).length > 1) await delayPage;
                 json.points = JSON.parse(body.ids).map(point);
                 break;
             case 'courier': {
@@ -265,12 +268,24 @@ async function run(browser) {
                         this.zoom = options.zoom;
                         window.centers.push(this.center);
                         window.zooms.push(this.zoom);
-                        this.geoObjects = {removeAll() {}, add() { target.textContent = 'Метка'; }};
-                        this.events = {add(name, cb) {
-                            if (name === 'click') target.onclick = () => cb({get: () => [55.75, 37.6]});
+                        this.geoObjects = {removeAll() { target.replaceChildren(); }, add(pin) {
+                            const node = document.createElement('button');
+                            node.type = 'button';
+                            node.textContent = 'Метка ' + (target.childElementCount + 1);
+                            node.dataset.lon = pin.xy?.[1];
+                            node.onclick = event => pin.click?.(event);
+                            target.append(node);
+                        }};
+                        this.events = {add: (name, cb) => {
+                            if (name === 'click') target.onclick = () => cb({get: key => key === 'target' ? this : [55.75, 37.6]});
+                            if (name === 'boundschange') this.onBoundsChange = cb;
                         }};
                     }
-                    setCenter(xy, zoom) { window.recentered = this.center = xy; this.zoom = zoom; }
+                    setCenter(xy, zoom) {
+                        window.recentered = this.center = xy;
+                        this.zoom = zoom;
+                        this.onBoundsChange?.();
+                    }
                     getCenter() { return this.center; }
                     getBounds() {
                         const [lat, lon] = this.center;
@@ -279,7 +294,12 @@ async function run(browser) {
                     getZoom() { return this.zoom; }
                     destroy() { window.destroyed = true; }
                 },
-                Placemark: class { constructor() { this.events = {add() {}}; } }
+                Placemark: class {
+                    constructor(xy) {
+                        this.xy = xy;
+                        this.events = {add: (name, cb) => { if (name === 'click') this.click = cb; }};
+                    }
+                }
             };
             if (mode !== 'off') {
                 window.ymaps.geocode = async query => {
@@ -450,6 +470,127 @@ async function run(browser) {
     assert.deepEqual(await page.evaluate(() => window.centers), []);
     assert.equal(await page.locator('dialog').count(), 0);
     assert.equal(mapRequests(), beforeFallback);
+
+    // У группы сохраняется поэтапное приближение, одиночная метка открывает карточку.
+    expectedCenter = geocodes[msk];
+    const [lat, lon] = expectedCenter;
+    clusters = [
+        {lat, lon, count: 20, ids: Array.from({length: 20}, (_, i) => String(i + 2))},
+        {lat, lon: lon + 0.001, count: 1, ids: ['1']},
+        {lat, lon: lon + 0.004, count: 1, ids: ['22']}
+    ];
+    await page.setViewportSize({width: 1152, height: 780});
+    await openWithGeocoder('success', true);
+    const dot = index => page.locator('.coz-viewport button[data-lon="' + clusters[index].lon + '"]');
+    const card = page.locator('.coz-map-card');
+    const pick = card.getByRole('button', {name: 'Выбрать этот пункт'});
+    const closeCard = card.getByRole('button', {name: 'Закрыть карточку ПВЗ'});
+    const afterZoom = zoom => page.waitForRequest(req => {
+        const fields = new URLSearchParams(req.postData() || '');
+        return fields.get('action') === 'map' && fields.get('zoom') === String(zoom);
+    });
+    await first.waitFor();
+    await Promise.all([afterZoom(14), dot(0).click()]);
+    await first.waitFor();
+    assert(!await card.isVisible());
+    expectedCenter = [lat, lon + 0.001];
+    await Promise.all([afterZoom(18), dot(1).click()]);
+    await first.waitFor();
+    await pick.waitFor();
+    assert.deepEqual(await page.evaluate(() => window.currentMap.getCenter()), expectedCenter);
+    assert.equal(await card.locator('.coz-address').textContent(), 'Город, дом 1');
+    assert.equal(await card.locator('.coz-description').textContent(), 'Вход со двора <img src=x>');
+    assert.equal(await card.locator('img').count(), 0);
+    await card.locator('summary').click();
+    assert(await card.getByText('02.03 выходной').isVisible());
+    const mapBox = await page.locator('.coz-viewport').boundingBox();
+    const cardBox = await card.boundingBox();
+    assert(cardBox.x >= mapBox.x && cardBox.x + cardBox.width <= mapBox.x + mapBox.width);
+    assert(cardBox.y > mapBox.y + mapBox.height / 2 && cardBox.y + cardBox.height < mapBox.y + mapBox.height);
+    await page.keyboard.press('Escape');
+    await card.waitFor({state: 'detached'});
+    assert(await first.isVisible());
+    assert.equal(await hidden.inputValue(), '');
+    // В большом кластере на максимальном приближении остаётся выбор по списку.
+    await dot(0).click();
+    await first.waitFor();
+    assert.equal(await page.locator('.coz-item').count(), 20);
+    assert(!await card.isVisible());
+
+    // Адрес из следующей страницы загружается независимо. Поздний ответ не заменит новую карточку.
+    let finishPoint;
+    delayPoint = new Promise(resolve => { finishPoint = resolve; });
+    const loadingPoint = page.waitForRequest(req => new URLSearchParams(req.postData() || '').get('ids') === '["22"]');
+    expectedCenter = [lat, lon + 0.004];
+    await Promise.all([loadingPoint, dot(2).click()]);
+    await card.getByText('Загружаем адрес…').waitFor();
+    expectedCenter = [lat, lon + 0.001];
+    await dot(1).click();
+    finishPoint();
+    delayPoint = null;
+    await pick.waitFor();
+    assert.equal(await card.locator('.coz-address').textContent(), 'Город, дом 1');
+    await closeCard.click();
+    await card.waitFor({state: 'detached'});
+    await dot(1).click();
+    await pick.waitFor();
+    expectedCenter = [lat, lon];
+    await page.evaluate(center => window.currentMap.setCenter(center, 16), expectedCenter);
+    await card.waitFor({state: 'detached'});
+    await closeDialog();
+
+    // На телефоне карточка заменяет список, метка и кнопка выбора остаются в пределах диалога.
+    await page.setViewportSize({width: 350, height: 695});
+    await open.click();
+    await first.waitFor();
+    assert.equal(await page.evaluate(() => window.currentMap.getZoom()), 16);
+    expectedCenter = [lat, lon + 0.004];
+    await Promise.all([afterZoom(18), dot(2).click()]);
+    await pick.waitFor();
+    assert.equal(await card.locator('.coz-address').textContent(), 'Город, дом 22');
+    assert.equal(await card.locator('.coz-hours').textContent(), 'Часы работы 10:00–20:00');
+    const mobileMap = await page.locator('.coz-viewport').boundingBox();
+    const mobileCard = await card.boundingBox();
+    assert(Math.abs(mobileCard.y - mobileMap.y - mobileMap.height) < 1);
+    assert(mobileCard.x >= 0 && mobileCard.x + mobileCard.width <= 350 && mobileCard.y + mobileCard.height <= 695);
+    assert(!await first.isVisible());
+    await closeCard.click();
+    await first.waitFor();
+    // Быстрый выбор до завершения загрузки соседних адресов, затем отказ и возврат к списку.
+    let finishPage;
+    delayPage = new Promise(resolve => { finishPage = resolve; });
+    const loadingList = page.waitForRequest(req => {
+        const fields = new URLSearchParams(req.postData() || '');
+        return fields.get('action') === 'points' && JSON.parse(fields.get('ids')).length > 1;
+    });
+    expectedCenter = [lat, lon + 0.001];
+    await Promise.all([loadingList, dot(1).click()]);
+    reject = true;
+    await pick.click();
+    finishPage();
+    delayPage = null;
+    await card.getByText('Доставка недоступна').waitFor();
+    assert.equal(await hidden.inputValue(), '');
+    await closeCard.click();
+    await page.getByText('Обновить список адресов').click();
+    await first.waitFor();
+    reject = false;
+    expectedCenter = [lat, lon + 0.004];
+    await dot(2).click();
+    await pick.click();
+    await page.locator('dialog').waitFor({state: 'detached'});
+    assert.equal(await hidden.inputValue(), '22');
+    assert.equal(await address.inputValue(), 'Город, дом 22');
+    await open.click();
+    await first.waitFor();
+    assert.deepEqual(await page.evaluate(() => window.currentMap.getCenter()), expectedCenter);
+    assert.equal(await page.evaluate(() => window.currentMap.getZoom()), 18);
+    assert(!await card.isVisible());
+    await closeDialog();
+    await clear.click();
+    await page.locator('section .coz-status').filter({hasText: 'не выбран'}).waitFor();
+    clusters = null;
+    expectedCenter = [55.75, 37.6];
 
     // Цена по расчёту Ozon меняется только после явных действий, даже при двух виджетах.
     dynamic = true;

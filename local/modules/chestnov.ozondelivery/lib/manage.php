@@ -206,15 +206,31 @@ final class Manage
         return $point;
     }
 
-    public static function choose(int $orderId, int $shipmentId, int $revision, string $id, ?string $digest,
-        ?array $courier = null): array
+    private static function addressContext(int $orderId, int $shipmentId, int $revision): array
     {
-        [$order, $shipment, $account] = self::context($orderId, $shipmentId);
+        $context = self::context($orderId, $shipmentId);
         $binding = Shipments::find($shipmentId);
         if ((int)($binding['REVISION'] ?? 0) !== $revision
             || ($binding && ((int)$binding['ORDER_ID'] !== $orderId || $binding['STATE'] !== 'READY'))) {
             throw new DomainException('Отгрузка уже изменилась. Проверьте её перед выбором адреса.');
         }
+        return $context;
+    }
+
+    public static function locate(int $orderId, int $shipmentId, int $revision, array $input): array
+    {
+        [$order, $shipment, $account] = self::addressContext($orderId, $shipmentId, $revision);
+        if (!self::isCourier($shipment) || Accounts::get($account)['MODE'] !== 'seller') {
+            throw new DomainException('Поиск адреса доступен для курьерской доставки Seller.');
+        }
+        $location = Checkout::properties($order)['location'];
+        return Courier::locate($input, Checkout::cityQuery($location ? (string)$location->getValue() : ''));
+    }
+
+    public static function choose(int $orderId, int $shipmentId, int $revision, string $id, ?string $digest,
+        ?array $courier = null): array
+    {
+        [$order, $shipment, $account] = self::addressContext($orderId, $shipmentId, $revision);
         $point = self::check($order, $shipment, $account, $id, $courier);
         if ($digest === null) {
             return $point;

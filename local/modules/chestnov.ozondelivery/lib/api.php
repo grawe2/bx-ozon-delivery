@@ -39,6 +39,66 @@ final class Api
         return self::call($id, '/v1/posting/label', ['posting_number' => $postingNumber], null);
     }
 
+    /** Admin-initiated read probes only. Never renew a grant, retry a request or look up a real order. */
+    public static function checkConnection(int $id): array
+    {
+        global $USER;
+        if (!$USER || !$USER->IsAdmin()) {
+            throw new RuntimeException('Проверить подключение может только администратор.');
+        }
+        $mode = Accounts::get($id)['MODE'];
+        $token = Accounts::accessToken($id, readOnly: true);
+        $business = $mode === 'business';
+        $paths = match ($mode) {
+            'seller'=>['FBO'=>'/v3/posting/fbo/list', 'FBS'=>'/v4/posting/fbs/list'],
+            'business'=>['Справочник ПВЗ'=>'/v1/delivery-point/list'],
+            default=>throw new RuntimeException('Неизвестный тип кабинета Ozon.'),
+        };
+        $now = time();
+        $data = $business ? ['pagination'=>['limit'=>1]] : [
+            'filter'=>[
+                'order_numbers'=>['00000000-0000'],
+                'since'=>gmdate('Y-m-d\TH:i:s\Z', $now-60), 'to'=>gmdate('Y-m-d\TH:i:s\Z', $now-59),
+            ],
+            'cursor'=>'', 'limit'=>1, 'sort_dir'=>'ASC',
+        ];
+        $results = [];
+        foreach ($paths as $name=>$path) {
+            $diagnostic = new ApiDiagnostic();
+            $status = 0;
+            $error = null;
+            try {
+                $reply = self::request(self::ORIGINS[$mode].$path, $data, $diagnostic, $token, null, $status);
+                $valid = $business
+                    ? is_array($reply['delivery_points'] ?? null) && array_is_list($reply['delivery_points'])
+                    : ($reply['postings'] ?? null) === [] && ($reply['has_next'] ?? null) === false;
+                unset($reply);
+                if (!$valid) {
+                    throw new RuntimeException('Неожиданный формат ответа.');
+                }
+                $hint = 'Чтение доступно.';
+            } catch (\Throwable $e) {
+                $error = $e;
+                $hint = match ($status) {
+                    0=>'Нет ответа от Ozon. Проверьте соединение.',
+                    401=>'Ozon отклонил токен. Обновите доступ и повторите проверку.',
+                    403=>$business ? 'Проверьте право delivery-api.delivery-point в приложении.'
+                        : 'Проверьте право чтения отправлений '.$name.' и повторите авторизацию Seller.',
+                    400, 422=>'Ozon отклонил проверочный фильтр. Доступ не подтверждён.',
+                    429=>'Достигнут лимит запросов. Повторите проверку позже.',
+                    default=>'Доступ не подтверждён. Проверьте ответ сервиса через поддержку Ozon.',
+                };
+            }
+            Audit::request($path, $id, false, $error, $diagnostic);
+            $http = $status >= 100 && $status <= 599 ? ' · HTTP '.$status : '';
+            $results[] = [
+                'ok'=>$error === null,
+                'message'=>$name.' · POST '.$path.$http.($error ? $diagnostic->details() : '').'. '.$hint,
+            ];
+        }
+        return $results;
+    }
+
     private static function call(int $accountId, string $path, array $data, ?string $uuid): array|string
     {
         $error = null;
@@ -136,7 +196,7 @@ final class Api
     }
 
     private static function request(string $url, array $payload, ApiDiagnostic $diagnostic,
-        ?string $bearer = null, ?string $uuid = null): array|string
+        ?string $bearer = null, ?string $uuid = null, ?int &$responseStatus = null): array|string
     {
         $path = parse_url($url, PHP_URL_PATH);
         $pdf = $path === '/v1/posting/label';
@@ -159,7 +219,7 @@ final class Api
                 $http->setHeader('Authorization', 'Bearer ' . $bearer);
             }
             $body = $http->post($url, json_encode((object)$payload, JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE));
-            $status = (int)$http->getStatus();
+            $responseStatus = $status = (int)$http->getStatus();
             $diagnostic->capture($http);
         } catch (\Throwable) {
             throw $diagnostic->failure($path, 'Не удалось выполнить запрос к Ozon.');

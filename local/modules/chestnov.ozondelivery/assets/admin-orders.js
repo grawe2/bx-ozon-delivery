@@ -8,9 +8,24 @@
     const creating = card.pathname.endsWith('/sale_order_create.php') || (edit && (!id || id === '0'));
     const orderId = creating ? '0' : id;
     const once = Symbol.for('chestnov.ozondelivery.admin-orders');
-    if (window[once] || !/^\/bitrix\/admin\/sale_order_(view|edit|create)\.php$/.test(card.pathname)
-        || (!creating && !/^[1-9]\d*$/.test(orderId)) || !window.HTMLDialogElement?.prototype.showModal || !window.fetch) return;
+    if (window[once]) return;
     window[once] = true;
+
+    function resetCoordinates(event) {
+        const field = event.target;
+        const form = field.closest?.('.ch-oz-orders [data-ozon-courier] form[data-operation="pick_check"]');
+        if (!form || !['city', 'street', 'house_number', 'apartment', 'latitude', 'longitude'].includes(field.name)) return;
+        if (field.name !== 'latitude' && field.name !== 'longitude') {
+            form.elements.namedItem('latitude').value = '';
+            form.elements.namedItem('longitude').value = '';
+        }
+        form.querySelector('[data-geocode-result]')?.remove();
+        form.querySelector('input[name="point_id"]')?.remove();
+    }
+    document.addEventListener('input', resetCoordinates);
+    document.addEventListener('change', resetCoordinates);
+    if (!/^\/bitrix\/admin\/sale_order_(view|edit|create)\.php$/.test(card.pathname)
+        || (!creating && !/^[1-9]\d*$/.test(orderId)) || !window.HTMLDialogElement?.prototype.showModal || !window.fetch) return;
 
     function el(tag, name, text) {
         const node = document.createElement(tag);
@@ -143,9 +158,10 @@
             content.replaceChildren(error, reload);
         }
 
-        async function load(target, form = null) {
+        async function load(target, form = null, locate = false) {
             if (pending || !dialog.open || !target) return;
             const body = form ? new URLSearchParams(new FormData(form)) : null;
+            if (locate) body.set('locate_house', 'Y');
             const operation = body?.get('operation');
             writing = ['create', 'approve', 'cancel', 'sync', 'refresh', 'pick_save', 'recover'].includes(operation);
             const controller = new AbortController();
@@ -229,10 +245,11 @@
             event.preventDefault();
             event.stopPropagation();
             const form = event.target;
-            if (pending || form.method !== 'post' || !form.reportValidity()) return;
+            const locate = event.submitter?.name === 'locate_house';
+            if (pending || form.method !== 'post' || (!locate && !form.reportValidity())) return;
             const target = scopedUrl(form.action);
             if (target && target.searchParams.get('shipment_id') === form.elements.namedItem('shipment_id')?.value) {
-                load(target, form);
+                load(target, form, locate);
             }
         });
         dialog.showModal();

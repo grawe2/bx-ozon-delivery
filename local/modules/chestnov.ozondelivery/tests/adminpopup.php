@@ -34,12 +34,26 @@ namespace Bitrix\Main {
 }
 
 namespace Chestnov\OzonDelivery {
-    foreach (['access','audit','batch','tracking'] as $name) require_once __DIR__ . '/../lib/'.$name.'.php';
+    foreach (['access','audit','batch','tracking','courier'] as $name) require_once __DIR__ . '/../lib/'.$name.'.php';
 
     final class Manage
     {
         public static function candidates(int $id): array { return []; }
-        public static function courierOrder(int $orderId, int $shipmentId): bool { return false; }
+        public static function courierOrder(int $orderId, int $shipmentId): bool { return $orderId===8 && $shipmentId===17; }
+        public static function locate(int $orderId, int $shipmentId, int $revision, array $input): array
+        {
+            Orders::$calls[] = ['locate', $orderId, $shipmentId, $revision];
+            if ($input['house_number'] !== '15') throw new \DomainException('Уточните номер дома');
+            return ['courier'=>Courier::normalize(['latitude'=>55.751, 'longitude'=>37.612] + $input),
+                'formatted'=>'Москва, Тестовая улица, 15 <sample>'];
+        }
+        public static function choose(int $orderId, int $shipmentId, int $revision, string $point, ?string $digest, array $input): array
+        {
+            Orders::$calls[] = ['choose', $shipmentId, $digest];
+            $choice = Courier::point(Courier::normalize($input));
+            verify($point === '' || $point === $choice['id'], 'Stale suggestion');
+            return $choice + ['price'=>123.45,'digest'=>'digest-17','eta'=>'завтра'];
+        }
         public static function services(): array { return [123=>'Тестовая доставка']; }
         public static function canRecover(array $row): bool { return false; }
         public static function search(int $orderId, int $sid, int $service, string $city, string $id): array
@@ -137,6 +151,7 @@ namespace {
     use Chestnov\OzonDelivery\Shipments;
 
     if (($argv[1] ?? '') === '--request') {
+        putenv('CHESTNOV_OZON_GEOCODER_KEY=fixture-geo-key');
         $fixture = json_decode(stream_get_contents(STDIN), true, 32, JSON_THROW_ON_ERROR);
         $_GET = $fixture['query'];
         $_POST = $fixture['post'];
@@ -156,7 +171,7 @@ namespace {
             public function AuthForm(string $text): void { echo 'AUTH_REQUIRED'; }
             public function RestartBuffer(): void { if (ob_get_level()) ob_clean(); }
         };
-        $bindings = [11 => 8, 12 => 8, 13 => 9, 14 => 8, 15 => 8, 16 => 8];
+        $bindings = [11 => 8, 12 => 8, 13 => 9, 14 => 8, 15 => 8, 16 => 8, 17 => 8];
         foreach ($fixture['ids'] as $sid) {
             Shipments::$rows[$sid] = [
                 'SHIPMENT_ID' => $sid, 'ORDER_ID' => $bindings[$sid], 'ACCOUNT_ID' => 1,
@@ -164,7 +179,9 @@ namespace {
                 'ETA' => 'ETA', 'MODE' => 'seller', 'STATE' => $sid === 12 ? 'CREATED' : 'READY',
                 'POSTINGS' => '', 'REVISION' => 3, 'OZON_NUMBER' => $sid === 12 ? 'OZ-TEST-12' : '',
             ];
-            if ($sid === 15) {
+            if ($sid === 17) {
+                Shipments::$rows[$sid]['POINT_ID'] = '';
+            } elseif ($sid === 15) {
                 $details = [
                     'BOX-A'=>'created', 'BOX-B'=>'ready_for_shipping', 'BOX-C'=>'in_courier_service',
                     'BOX-D'=>'delivered', 'BOX-E'=>'canceled', 'BOX-F'=>'created',
@@ -305,6 +322,44 @@ namespace {
     popup($html, 12, true);
     verify($calls === [['cancel', 12, 508]] && str_contains($html, 'Pending'), 'Cancel did not refresh shipment');
 
+    // The same server-rendered courier form works in a dialog and as a separate admin page.
+    $courier = ['shipment_id'=>'17'] + $scope;
+    $lookup = ['shipment_id'=>'17', 'operation'=>'pick_check', 'locate_house'=>'Y',
+        'city'=>'Москва', 'street'=>'Тестовая', 'house_number'=>'15', 'apartment'=>'90'] + $post;
+    [$html,,$calls] = render($courier, ids:[17]);
+    $path = popup($html, 17);
+    verify(!$calls && $path->query('//button[@name="locate_house" and @formnovalidate]')->length===1
+        && !str_contains($html, 'fixture-geo-key') && !str_contains($html, '<script'), 'Lookup controls in popup');
+    foreach ([['revision'=>'2'],['sessid'=>'invalid'],['shipment_id'=>'12']] as $bad) {
+        [$html,,$calls] = render($courier, $bad+$lookup, [17]);
+        verify(!$calls && str_contains($html, 'role="alert"'), 'Rejected lookup reached geocoder');
+    }
+    [$html,,$calls] = render($detail, ['shipment_id'=>'11']+$lookup);
+    verify(!$calls && str_contains($html, 'role="alert"'), 'Lookup on pickup-point delivery');
+    [$html,,$calls] = render($courier, $lookup, [17]);
+    $path = popup($html, 17);
+    verify($calls === [['locate',8,17,3]] && str_contains($html,'15 &lt;sample&gt;')
+        && !str_contains($html, 'fixture-geo-key') && !str_contains($html,'pick_save')
+        && $path->query('//input[@name="latitude" and @value="55.751"]')->length===1
+        && $path->query('//input[@name="longitude" and @value="37.612"]')->length===1
+        && $path->query('//input[@name="apartment" and @value="90"]')->length===1, 'Geocoder preview only');
+    $checkAddress = ['locate_house'=>'', 'latitude'=>'55.751','longitude'=>'37.612',
+        'point_id'=>$path->query('//input[@name="point_id"]')->item(0)->getAttribute('value')] + $lookup;
+    [$html,,$calls] = render($courier, $checkAddress, [17]);
+    $path = popup($html, 17);
+    verify($calls===[['choose',17,null]] && $path->query('//form[@data-operation="pick_save"]//input[@name="confirm" and @required]')->length===1
+        && str_contains($html,'digest-17'), 'Confirmation after courier checkout');
+    [$html,,$calls] = render($courier, ['operation'=>'pick_save','digest'=>'digest-17']+$checkAddress, [17]);
+    verify(!$calls && str_contains($html, 'role="alert"'), 'Address saved without confirmation');
+    [$html,,$calls] = render(['shipment_id'=>'17'], $lookup, [17], false);
+    verify($calls === [['locate',8,17,3]] && str_contains($html,'TEST_ADMIN_HEADER')
+        && str_contains($html,'/local/modules/chestnov.ozondelivery/assets/admin-orders.js')
+        && str_contains($html,'data-geocode-result') && !str_contains($html,'fixture-geo-key')
+        && !str_contains($html,'https://'), 'Standalone courier form loaded foreign script or lacked lookup');
+    [$html] = render($courier, ['house_number'=>'16','latitude'=>'55.751','longitude'=>'37.612']+$lookup, [17]);
+    verify(str_contains($html,'Уточните номер дома') && !str_contains($html,'55.751')
+        && !str_contains($html,'37.612'), 'Stale coordinates preserved after failed lookup');
+
     // Both cards belong to the same order. Only MULTI uses parcel-scoped forms.
     $multi = ['shipment_id'=>'15'] + $scope;
     $multiPost = ['shipment_id'=>'15'] + $post;
@@ -421,5 +476,5 @@ namespace {
     verify($status === 200 && str_contains($html,'data-ozon-choice="123:42"') && !str_contains($html, '<sample>'), 'New order picker');
     [$html, $status] = render($new, $select, admin:false);
     verify($status === 403 && !str_contains($html,'Address-'), 'No pickup search without permissions');
-    echo "OK admin popup: order scope, navigation, preview, create, cancellation, permissions, CSRF, revision, confirmation, single and multi-parcel actions\n";
+    echo "OK admin popup: courier lookup, order scope, navigation, preview, create, cancellation, permissions, CSRF, revision, confirmation, single and multi-parcel actions\n";
 }

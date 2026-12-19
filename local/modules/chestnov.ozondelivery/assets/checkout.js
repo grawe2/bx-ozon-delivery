@@ -188,6 +188,8 @@
         head.append(element('strong', 'title', courier ? 'Курьер Ozon' : 'Пункты выдачи Ozon'), button('Закрыть', close, 'link'));
         const layout = element('div', 'layout');
         const canvas = element('div', 'map');
+        const viewport = element('div', 'viewport');
+        if (!courier) canvas.append(viewport);
         const panel = element('div', 'panel');
         const status = element('div', 'status', 'Проверяем доступность доставки…');
         status.setAttribute('role', 'status');
@@ -207,7 +209,7 @@
         document.body.append(dialog);
         const life = new AbortController();
         state.close = close;
-        let map, api, timer, pending, radius = 8, ids = [], selecting = false;
+        let map, api, timer, pending, preview, radius = 8, ids = [], selecting = false;
         const results = new Map();
         const {site, location, city, lat, lon} = state.cfg;
         const cityKey = JSON.stringify([site, location, city, location || city ? null : coords(lat, lon)]);
@@ -220,6 +222,7 @@
         function close() {
             if (life.signal.aborted) return;
             life.abort();
+            hideCard();
             pending?.abort();
             clearTimeout(timer);
             if (!courier && map && center) {
@@ -261,13 +264,19 @@
             search.hidden = results.size === 0;
         }
 
-        async function select(point) {
+        async function select(point, card = null) {
             if (selecting) return;
+            if (!card) hideCard();
             selecting = true;
             clearTimeout(timer);
             pending?.abort();
             panel.setAttribute('aria-busy', 'true');
             notice('Проверяем доставку заказа в выбранный пункт…');
+            if (card) {
+                card.pick.disabled = true;
+                card.message.classList.remove('coz-error');
+                card.message.textContent = status.textContent;
+            }
             try {
                 const data = await request(state, 'select', {point: point.id}, life.signal);
                 if (!alive()) return;
@@ -277,9 +286,20 @@
                 close();
                 setPoint(state, data.point, true);
             } catch (e) {
-                if (alive()) notice(e.message, true);
+                if (alive()) {
+                    notice(e.message, true);
+                    // При быстром выборе с карты запрос соседних ПВЗ мог быть отменён.
+                    if (map && !list.childElementCount) {
+                        list.append(button('Обновить список адресов', refresh, 'link'));
+                    }
+                    if (card && preview === card) {
+                        card.message.classList.add('coz-error');
+                        card.message.textContent = e.message;
+                    }
+                }
             } finally {
                 selecting = false;
+                if (card) card.pick.disabled = false;
                 panel.removeAttribute('aria-busy');
             }
         }
@@ -418,6 +438,7 @@
 
             function resetSearch() {
                 if (selecting) return;
+                hideCard();
                 center = null;
                 views.delete(state.form);
                 clearTimeout(timer);
@@ -510,16 +531,66 @@
             }
         }
 
+        function hideCard(focusMap = false) {
+            if (!preview) return;
+            preview.controller.abort();
+            preview.node.remove();
+            preview = null;
+            canvas.classList.remove('coz-with-card');
+            if (focusMap) viewport.focus({preventScroll: true});
+        }
+
+        async function showCard(group) {
+            hideCard();
+            const id = group.ids[0];
+            const node = element('section', 'map-card');
+            node.setAttribute('aria-label', 'Пункт выдачи Ozon');
+            const dismiss = button('×', () => hideCard(true), 'link');
+            dismiss.setAttribute('aria-label', 'Закрыть карточку ПВЗ');
+            const body = element('div', 'map-details');
+            const message = element('div', 'status', 'Загружаем адрес…');
+            message.setAttribute('role', 'status');
+            node.append(dismiss, body, message);
+            canvas.append(node);
+            canvas.classList.add('coz-with-card');
+            // Обновление списка при приближении карты не должно отменять запрос карточки.
+            const card = {node, message, controller: new AbortController(), xy: group.xy};
+            preview = card;
+            const {signal} = card.controller;
+            dismiss.focus({preventScroll: true});
+            try {
+                let point = results.get(id);
+                map.setCenter(group.xy, Math.max(18, map.getZoom()), {duration: 0});
+                if (!point) {
+                    const data = await request(state, 'points', {ids: JSON.stringify([id])}, signal);
+                    if (signal.aborted || !alive()) return;
+                    point = data.points?.find(item => String(item?.id) === id);
+                }
+                if (!point?.address) throw new Error('Пункт выдачи недоступен. Выберите другой адрес.');
+                message.textContent = '';
+                body.append(pointCard(point));
+                card.pick = button('Выбрать этот пункт', () => select(point, card));
+                node.append(card.pick);
+            } catch (e) {
+                if (signal.aborted || !alive()) return;
+                message.classList.add('coz-error');
+                message.textContent = e.message;
+            }
+        }
+
         function showClusters(groups) {
             map.geoObjects.removeAll();
             groups.forEach(group => {
-                const count = Number(group.count) || group.ids.length;
+                const count = Math.max(Number(group.count) || 0, group.ids.length);
                 const pin = new api.Placemark(group.xy, count > 1 ? {iconContent: String(count)} : {}, {
                     preset: count > 1 ? 'islands#blueCircleIcon' : 'islands#blueDotIcon'
                 });
-                pin.events.add('click', () => {
-                    if (selecting) return;
-                    if (count > 1 && map.getZoom() < 18) {
+                pin.events.add('click', event => {
+                    event?.stopPropagation?.();
+                    if (selecting || !alive()) return;
+                    if (count === 1) return showCard(group);
+                    hideCard();
+                    if (map.getZoom() < 18) {
                         map.setCenter(group.xy, Math.min(18, map.getZoom() + 2));
                     } else {
                         clearTimeout(timer);
@@ -600,13 +671,19 @@
                 try {
                     if (api) {
                         canvas.hidden = false;
-                        map = new api.Map(canvas, {
+                        viewport.tabIndex = -1;
+                        viewport.setAttribute('aria-label', 'Карта пунктов выдачи');
+                        map = new api.Map(viewport, {
                             center: center || [61, 90], zoom: view?.zoom ?? (center ? 12 : 3),
                             controls: choose ? ['zoomControl', 'searchControl'] : ['zoomControl']
                         }, {autoFitToViewport: 'always'});
+                        map.events.add('click', event => {
+                            if (event.get('target') !== map || selecting) return;
+                            hideCard();
+                            if (choose) choose(coords(...event.get('coords')));
+                        });
                         if (choose) {
                             if (!center && !pending) notice('Найдите город или укажите место на карте.');
-                            map.events.add('click', event => choose(coords(...event.get('coords'))));
                             const control = map.controls?.get('searchControl');
                             control?.events.add('resultselect', event => {
                                 control.getResult(event.get('index')).then(result => {
@@ -616,6 +693,10 @@
                         }
                         map.events.add('boundschange', () => {
                             if (selecting || !center) return;
+                            if (preview) {
+                                const xy = map.getCenter();
+                                if (preview.xy.some((value, i) => Math.abs(value - xy[i]) > 0.00001)) hideCard();
+                            }
                             clearTimeout(timer);
                             pending?.abort();
                             timer = setTimeout(refresh, 350);
@@ -633,6 +714,11 @@
         }
 
         dialog.addEventListener('close', close);
+        dialog.addEventListener('cancel', event => {
+            if (!preview) return;
+            event.preventDefault();
+            hideCard(true);
+        });
         search.addEventListener('input', render);
         if (dialog.showModal) dialog.showModal();
         else dialog.setAttribute('open', '');

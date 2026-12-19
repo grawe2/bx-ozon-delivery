@@ -6,6 +6,7 @@ namespace Chestnov\OzonDelivery;
 use Bitrix\Main\Application;
 use Bitrix\Main\Config\Configuration;
 use Bitrix\Main\Config\Option;
+use Bitrix\Main\Type\DateTime;
 use Bitrix\Sale\Delivery\Services\Table as DeliveryTable;
 use RuntimeException;
 
@@ -53,6 +54,68 @@ final class Accounts
             throw new RuntimeException('Кабинет Ozon не найден.');
         }
         return self::metadata($row);
+    }
+
+    /** One local read for the visible admin page. No key material leaves this method. */
+    public static function accessStates(array $ids): array
+    {
+        global $USER;
+        if (!$USER || !$USER->IsAdmin()) {
+            throw new RuntimeException('Проверить срок доступа может только администратор.');
+        }
+        $ids = array_values(array_unique(array_filter(array_map('intval', $ids))));
+        if (!$ids) {
+            return [];
+        }
+        $rows = AccountTable::getList([
+            'select'=>['ID','MODE','SELLER_ID','CLIENT_ID','EXPIRES_AT','CREDENTIALS'],
+            'filter'=>['@ID'=>$ids],
+        ]);
+        $states = [];
+        $now = time();
+        while ($row = $rows->fetch()) {
+            $id = (int)$row['ID'];
+            try {
+                $keys = self::decrypt($row);
+                $access = !empty($keys['access']);
+                $refresh = !empty($keys['refresh']);
+                unset($keys);
+            } catch (\Throwable) {
+                $states[$id] = [
+                    'status'=>'Проверьте ключ шифрования', 'expires'=>'', 'remaining'=>'',
+                    'renewal'=>'Данные недоступны', 'canCheck'=>false, 'canRenew'=>false, 'readable'=>false,
+                ];
+                continue;
+            }
+            $business = $row['MODE'] === 'business';
+            $until = $access ? (int)$row['EXPIRES_AT'] : 0;
+            $seconds = $until - $now;
+            $states[$id] = [
+                'status'=>match (true) {
+                    !$access => $business ? 'Получите токен' : 'Нужна авторизация',
+                    $seconds <= 0 => 'Срок истёк',
+                    $seconds <= 90 => 'Срок истекает',
+                    default => 'Срок не истёк',
+                },
+                'expires'=>$until > 0 ? DateTime::createFromTimestamp($until)->toString() : '',
+                'remaining'=>$seconds > 0 ? self::remaining($seconds) : '',
+                'renewal'=>$business ? 'По ключам приложения, refresh не нужен'
+                    : ($refresh ? 'Refresh-токен сохранён' : 'Нет refresh-токена'),
+                'canCheck'=>$seconds > 0, 'canRenew'=>$business || $refresh, 'readable'=>true,
+            ];
+        }
+        return $states;
+    }
+
+    private static function remaining(int $seconds): string
+    {
+        if ($seconds < 60) {
+            return $seconds.' сек.';
+        }
+        $days = intdiv($seconds, 86400);
+        $hours = intdiv($seconds % 86400, 3600);
+        $minutes = intdiv($seconds % 3600, 60);
+        return ($days ? $days.' дн. ' : '') . ($days || $hours ? $hours.' ч. ' : '') . $minutes.' мин.';
     }
 
     /** List fields only. Neither rendering nor importing catalog mappings needs OAuth data. */
@@ -275,7 +338,7 @@ final class Accounts
         return 'https://' . $host . self::ADMIN_PATH;
     }
 
-    public static function beginAuthorization(int $id, int $userId, bool $extendedFbs = false): string
+    public static function beginAuthorization(int $id, int $userId, bool $extendedFbs = false, array $list = []): string
     {
         $account = self::get($id);
         if ($account['MODE'] !== 'seller') {
@@ -286,6 +349,7 @@ final class Accounts
         Application::getInstance()->getSession()->set(self::STATE_KEY, [
             'nonce' => $state, 'created' => time(), 'uid' => $userId,
             'id' => $id, 'client' => $account['CLIENT_ID'], 'callback' => $callback,
+            'list' => array_intersect_key($list, array_flip(['q','sort','direction','page'])),
         ]);
         return 'https://seller.ozon.ru/app/appstore/oauth/authorize?' . http_build_query([
             'response_type' => 'code', 'access_type' => 'offline', 'prompt' => 'select_company',
@@ -295,7 +359,7 @@ final class Accounts
         ], '', '&', PHP_QUERY_RFC3986);
     }
 
-    public static function finishAuthorization(int $userId, string $state, string $code): int
+    public static function finishAuthorization(int $userId, string $state, string $code, ?array &$list = null): int
     {
         $session = Application::getInstance()->getSession();
         $flow = $session->get(self::STATE_KEY);
@@ -304,6 +368,7 @@ final class Accounts
             throw new RuntimeException('Запрос авторизации устарел или не соответствует текущему сеансу.');
         }
         $session->remove(self::STATE_KEY);
+        $list = $flow['list'] ?? [];
         if ($code === '' || strlen($code) > 4096) {
             throw new RuntimeException('Ozon не передал код. Проверьте согласие на доступ.');
         }
@@ -320,8 +385,15 @@ final class Accounts
     }
 
     /** @internal A rejected token can be replaced by another worker while we wait for the lock. */
-    public static function accessToken(int $id, ?string $rejected = null, bool $force = false): string
+    public static function accessToken(int $id, ?string $rejected = null, bool $force = false, bool $readOnly = false): string
     {
+        if ($readOnly) {
+            $row = self::record($id);
+            if (empty($row['keys']['access']) || (int)$row['EXPIRES_AT'] <= time()) {
+                throw new RuntimeException('Для проверки нужен действующий токен. Обновите доступ в кабинете.');
+            }
+            return $row['keys']['access'];
+        }
         $usable = static fn(array $row): bool => !$force && $row['EXPIRES_AT'] > time() + 90
             && isset($row['keys']['access']) && $row['keys']['access'] !== $rejected;
         if (!$force && $usable($row = self::record($id))) {
@@ -398,7 +470,13 @@ final class Accounts
         if (!$row) {
             throw new RuntimeException('Кабинет Ozon не найден.');
         }
-        $raw = base64_decode($row['CREDENTIALS'], true);
+        $row['keys'] = self::decrypt($row);
+        return $row;
+    }
+
+    private static function decrypt(array $row): array
+    {
+        $raw = base64_decode((string)($row['CREDENTIALS'] ?? ''), true);
         $json = false;
         if ($raw !== false && strlen($raw) > 28) {
             $json = openssl_decrypt(substr($raw, 28), 'aes-256-gcm', self::key(), OPENSSL_RAW_DATA,
@@ -407,7 +485,6 @@ final class Accounts
         if ($json === false) {
             throw new RuntimeException('Не удалось прочитать данные доступа Ozon. Проверьте ключ шифрования.');
         }
-        $row['keys'] = json_decode($json, true, 16, JSON_THROW_ON_ERROR);
-        return $row;
+        return json_decode($json, true, 16, JSON_THROW_ON_ERROR);
     }
 }

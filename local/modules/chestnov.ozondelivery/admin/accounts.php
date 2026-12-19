@@ -8,7 +8,9 @@ use Bitrix\Main\Application;
 use Bitrix\Main\Context;
 use Bitrix\Main\Loader;
 use Chestnov\OzonDelivery\Accounts;
+use Chestnov\OzonDelivery\Api;
 use Chestnov\OzonDelivery\BusinessPoints;
+use Chestnov\OzonDelivery\GithubUpdate;
 use Chestnov\OzonDelivery\Legacy;
 use Chestnov\OzonDelivery\StatusMap;
 use Chestnov\OzonDelivery\StatusSync;
@@ -89,6 +91,9 @@ $matrixCatalogs = array_slice($catalogs, ($catalogPage - 1) * 40, 40, true);
 if ($request->isPost() || $callback) {
     $message = '';
     $error = false;
+    $checks = $returnList = [];
+    $fromList = false;
+    $continueUpdate = '';
     try {
         if (!CMain::IsHTTPS()) {
             throw new RuntimeException('Для управления кабинетом откройте админку по HTTPS.');
@@ -99,7 +104,16 @@ if ($request->isPost() || $callback) {
             }
             $id = (int)$scalar($request->getPost('account_id'));
             $action = $scalar($request->getPost('operation'));
+            $fromList = $request->getPost('from_list') === 'Y' && in_array($action, ['probe','refresh'], true);
             switch ($action) {
+                case 'update_check':
+                case 'update_apply':
+                    $token = $scalar($request->getPost('release_token'));
+                    $message = GithubUpdate::handle($action, $userId, $token, $request->getPost('confirm') === 'Y');
+                    if ($action === 'update_apply' && GithubUpdate::plan($userId)) {
+                        $continueUpdate = $token;
+                    }
+                    break;
                 case 'status_map':
                     StatusMap::save($request->getPost('status_map'));
                     $message = 'Соответствия статусов сохранены.';
@@ -154,11 +168,15 @@ if ($request->isPost() || $callback) {
                     break;
                 case 'authorize':
                     $extendedFbs = $request->getPost('extended_fbs') === 'Y';
-                    header('Location: ' . Accounts::beginAuthorization($id, $userId, $extendedFbs), true, 303);
+                    $list = ['q'=>$query, 'sort'=>$sort, 'direction'=>$direction, 'page'=>$page];
+                    header('Location: ' . Accounts::beginAuthorization($id, $userId, $extendedFbs, $list), true, 303);
                     exit;
+                case 'probe':
+                    $checks = Api::checkConnection($id);
+                    break;
                 case 'refresh':
                     Accounts::accessToken($id, null, true);
-                    $message = 'Ozon предоставил новый токен доступа.';
+                    $message = 'Кабинет №'.$id.'. Ozon предоставил новый токен доступа.';
                     break;
                 case 'sync':
                     if (Accounts::get($id)['MODE'] !== 'business') {
@@ -179,15 +197,16 @@ if ($request->isPost() || $callback) {
                     throw new RuntimeException('Неизвестная операция.');
             }
         } elseif ($request->getRequestMethod() === 'GET') {
-            $id = Accounts::finishAuthorization($userId, $scalar($request->getQuery('state')), $scalar($request->getQuery('code')));
+            $id = Accounts::finishAuthorization($userId, $scalar($request->getQuery('state')),
+                $scalar($request->getQuery('code')), $returnList);
             $message = 'Кабинет подключён к Ozon.';
         }
     } catch (Throwable $e) {
         $error = true;
         $message = get_class($e) === RuntimeException::class ? $e->getMessage() : 'Не удалось обработать запрос. Проверьте конфигурацию модуля.';
     }
-    $session->set($flashKey, [$message, $error]);
-    $destination = $view === 'list' ? $base . ($id > 0 ? '&edit=' . $id : '') : $listUrl();
+    $session->set($flashKey, [$message, $error, $checks, $id, $continueUpdate]);
+    $destination = $listUrl($returnList + ($view === 'list' && !$fromList && $id > 0 ? ['edit'=>$id] : []));
     header('Location: ' . $destination, true, 303);
     exit;
 }
@@ -208,13 +227,20 @@ $modes = ['seller' => 'Ozon Seller (FBO/FBS)', 'business' => 'Ozon Достав�
 $APPLICATION->SetTitle('Кабинеты Ozon');
 require $_SERVER['DOCUMENT_ROOT'] . '/bitrix/modules/main/include/prolog_admin_after.php';
 if (is_array($notice)) {
-    CAdminMessage::ShowMessage(['TYPE' => $notice[1] ? 'ERROR' : 'OK', 'MESSAGE' => $h($notice[0]), 'HTML' => false]);
+    if ($notice[0] !== '') {
+        CAdminMessage::ShowMessage(['TYPE' => $notice[1] ? 'ERROR' : 'OK', 'MESSAGE' => $h($notice[0]), 'HTML' => false]);
+    }
+    foreach ($notice[2] ?? [] as $check) {
+        CAdminMessage::ShowMessage(['TYPE'=>$check['ok'] ? 'OK' : 'ERROR',
+            'MESSAGE'=>$h('Кабинет №'.(int)$notice[3].' · '.$check['message']), 'HTML'=>false]);
+    }
 }
 require __DIR__.'/statusmap.php';
+require __DIR__.'/update.php';
 ?>
 <details <?= $installed ? '' : 'open' ?>>
     <summary>Проверка отправлений и журнал · <?= $installed ? 'агент зарегистрирован' : 'подключите агент' ?></summary>
-    <form method="post" action="<?=$h($base)?>">
+    <form method="post" action="<?=$h($listUrl())?>">
         <?=bitrix_sessid_post()?>
         <p>Агент проверяет отправления для бизнеса, отправления Seller по схемам FBO и FBS и запросы отмены. Интервал между запусками — 5 минут.</p>
         <p>Запросы на изменение и ошибки попадают в
@@ -226,8 +252,8 @@ require __DIR__.'/statusmap.php';
     </form>
 </details>
 <p>
-    <a class="adm-btn" href="<?=$h($base)?>">Кабинеты</a>
-    <a class="adm-btn" href="<?=$h($base)?>&amp;view=matrix">Сопоставить каталоги Seller</a>
+    <a class="adm-btn" href="<?=$h($listUrl(['view'=>'list']))?>">Кабинеты</a>
+    <a class="adm-btn" href="<?=$h($listUrl(['view'=>'matrix','page'=>1]))?>">Сопоставить каталоги Seller</a>
     <a class="adm-btn" href="<?=$h($base)?>&amp;view=legacy">Перенести привязки из MAXYSS</a>
 </p>
 <p>Для отслеживания Seller повторно авторизуйте кабинет с правами чтения отправлений.</p>
@@ -240,7 +266,7 @@ if ($view === 'legacy') {
 if ($view === 'list'): ?>
 <p>
     <?php foreach ($modes as $key => $title): ?>
-        <a class="adm-btn" href="<?=$h($base)?>&amp;mode=<?=$h($key)?>#oz-account">Добавить <?=$h($title)?></a>
+        <a class="adm-btn" href="<?=$h($listUrl(['mode'=>$key]))?>#oz-account">Добавить <?=$h($title)?></a>
     <?php endforeach; ?>
 </p>
 <?php if ($id || !$total || isset($modes[$scalar($request->getQuery('mode'))])): ?>
@@ -252,11 +278,16 @@ if ($view === 'list'): ?>
 <?php else: ?>
     <p>Введите данные частного приложения Ozon Доставки для бизнеса. После сохранения получите токен и загрузите пункты выдачи.</p>
 <?php endif; ?>
-<?php if ($id): ?>
-    <form method="post" action="<?=$h($base)?>">
+<?php if ($id && isset($accessStates[$id])): $accountState = $accessStates[$id]; ?>
+    <p><strong><?=$h($accountState['status'])?></strong>
+        <?php if ($accountState['expires']): ?> · Окончание срока <?=$h($accountState['expires'])?><?php endif; ?>
+        <?php if ($accountState['remaining']): ?> · Осталось <?=$h($accountState['remaining'])?><?php endif; ?>
+        · <?=$h($accountState['renewal'])?>
+    </p>
+    <form method="post" action="<?=$h($listUrl())?>">
         <?=bitrix_sessid_post()?>
         <input type="hidden" name="account_id" value="<?=$id?>">
-        <?php if ($mode === 'seller'): ?>
+        <?php if ($mode === 'seller' && $accountState['readable']): ?>
             <details>
                 <summary>Права на отправления FBS</summary>
                 <p>По умолчанию запрашивается только чтение FBS. Если для метода /v4/posting/fbs/list кабинет требует расширенных прав, сверьте настройки приложения в Ozon.</p>
@@ -265,8 +296,11 @@ if ($view === 'list'): ?>
             </details>
             <button type="submit" class="adm-btn" name="operation" value="authorize">Авторизовать в Ozon</button>
         <?php endif; ?>
-        <?php if ($mode === 'business' || $record['EXPIRES_AT']): ?>
+        <?php if ($accountState['canRenew']): ?>
             <button type="submit" class="adm-btn" name="operation" value="refresh">Получить новый токен</button>
+        <?php endif; ?>
+        <?php if ($accountState['canCheck']): ?>
+            <button type="submit" class="adm-btn" name="operation" value="probe">Проверить подключение</button>
         <?php endif; ?>
         <?php if ($mode === 'business'): ?>
             <button type="submit" class="adm-btn" name="operation" value="sync">Загрузить ещё ПВЗ</button>
@@ -274,7 +308,7 @@ if ($view === 'list'): ?>
         <?php endif; ?>
     </form>
 <?php endif; ?>
-<form action="<?=$h($base)?>" method="post" autocomplete="off">
+<form action="<?=$h($listUrl())?>" method="post" autocomplete="off">
     <?=bitrix_sessid_post()?>
     <input type="hidden" name="operation" value="save">
     <input type="hidden" name="account_id" value="<?=$id?>">
@@ -310,7 +344,7 @@ if ($view === 'list'): ?>
     <button class="adm-btn-save" type="submit">Сохранить кабинет</button>
 </form>
 <?php if ($id): ?>
-    <form method="post" action="<?=$h($base)?>">
+    <form method="post" action="<?=$h($listUrl())?>">
         <?=bitrix_sessid_post()?>
         <input type="hidden" name="account_id" value="<?=$id?>">
         <p><label><input type="checkbox" name="confirm" value="Y" required> Удалить из Битрикса кабинет и сохранённые ключи</label>

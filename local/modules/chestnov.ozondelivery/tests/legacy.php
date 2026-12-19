@@ -63,12 +63,14 @@ namespace Bitrix\Main\ORM\Data {
     class DataManager
     {
         public static array $legacy = [], $accounts = [], $writes = [];
+        public static bool $adminList = false;
         private static function filter(array $where): array
         {
             $rows = static::class === LegacyTable::class ? self::$legacy : self::$accounts;
             foreach ($where as $key => $value) {
                 $rows = array_filter($rows, static fn($row) => match ($key) {
                     '=ID' => $row['ID'] === $value,
+                    '@ID' => in_array($row['ID'], $value, true),
                     '=MODE' => $row['MODE'] === $value,
                     '@SELLER_ID' => in_array($row['SELLER_ID'], $value, true),
                     0 => $value['LOGIC'] === 'OR' && (str_contains($row['NAME'], $value['%NAME'])
@@ -83,6 +85,8 @@ namespace Bitrix\Main\ORM\Data {
             $rows = static::filter($params['filter'] ?? []);
             if (static::class === LegacyTable::class) {
                 check($params['select'] === ['ID','IBLOCK_PROPERTY'], 'read outside the safe projection');
+            } elseif (in_array('CREDENTIALS', $params['select'], true)) {
+                check(self::$adminList && isset($params['filter']['@ID']), 'only inspect tokens on the visible admin list');
             } else {
                 check(!array_diff($params['select'], ['ID','NAME','MODE','SELLER_ID','MAPPING','EXPIRES_AT']), 'account secrets');
             }
@@ -207,6 +211,7 @@ namespace {
     $userId = 5;
     $matrixCatalogs = $catalogs;
     foreach (['list'=>'Seller &lt;1&gt;', 'matrix'=>'name="mapping[2][1]"', 'legacy'=>'name="preview"'] as $view=>$needle) {
+        Fixture::$adminList = $view === 'list';
         ob_start();
         require __DIR__.'/../admin/'.($view === 'legacy' ? 'legacy' : 'accountlist').'.php';
         $html = ob_get_clean();

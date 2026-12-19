@@ -120,7 +120,12 @@ final class Batch
         if (!$allowed || empty($row['OZON_NUMBER'])) {
             throw new RuntimeException('Отгрузка №' . $id . ' не подходит для выбранного действия.');
         }
-        if ($business) {
+        if ($business && $row['STATE'] === 'MULTI' && $action === 'refresh') {
+            $numbers = Tracking::data($row)['numbers'];
+            if (count($numbers) < 2 || count($numbers) > 100 || count(array_unique($numbers)) !== count($numbers)) {
+                throw new RuntimeException('Проверьте номера посылок отгрузки №' . $id . '.');
+            }
+        } elseif ($business) {
             Orders::posting($row);
         }
         return $row;

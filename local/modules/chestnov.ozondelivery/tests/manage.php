@@ -7,6 +7,8 @@ namespace {
         exit;
     }
     define('ADMIN_SECTION', true);
+    putenv('CHESTNOV_OZON_GEOCODER_KEY');
+    function check_bitrix_sessid(): bool { return true; }
 
     function check(bool $ok, string $message): void
     {
@@ -98,6 +100,45 @@ namespace Bitrix\Main {
         public function startTransaction(): void { check((bool)self::$locks, 'Запись без блокировки'); }
         public function commitTransaction(): void { ++self::$commits; }
         public function rollbackTransaction(): void { ++self::$rollbacks; }
+    }
+}
+
+namespace Bitrix\Main\Config {
+    final class Configuration
+    {
+        public static string $key = '';
+        public static function getValue(string $name): array
+        {
+            check($name === 'chestnov_ozondelivery', 'Не тот раздел настроек');
+            return ['geocoder_key'=>self::$key];
+        }
+    }
+    final class Option
+    {
+        public static function get(string $module, string $key, string $default): string { return $default; }
+    }
+}
+
+namespace Bitrix\Main\Web {
+    final class HttpClient
+    {
+        public static array $requests = [];
+        public static string $body = '';
+        public static int $status = 200;
+        public function __construct(array $settings)
+        {
+            check(!$settings['redirect'] && !$settings['disableSslVerification'] && !$settings['debugLevel']
+                && !$settings['privateIp'] && $settings['bodyLengthMax'] <= 131072, 'Параметры запроса геокодера');
+        }
+        public function get(string $url): string
+        {
+            check(str_starts_with($url, 'https://geocode-maps.yandex.ru/v1/?'), 'Адрес геокодера');
+            parse_str(parse_url($url, PHP_URL_QUERY), $params);
+            self::$requests[] = $params;
+            if (self::$status === 0) throw new \RuntimeException('Transport failure '.$url);
+            return self::$body;
+        }
+        public function getStatus(): int { return self::$status; }
     }
 }
 
@@ -291,7 +332,7 @@ namespace Chestnov\OzonDelivery {
     }
     final class Api
     {
-        public static array $posting = [], $writes = [];
+        public static array $posting = [], $writes = [], $batchReplies = [];
         public static int $calls = 0;
         public static function post(int $account, string $path, array $data, ?string $uuid = null): array
         {
@@ -326,6 +367,11 @@ namespace Chestnov\OzonDelivery {
                     self::$writes[] = $data;
                     throw new \RuntimeException('Имитация обрыва связи');
                 case '/v1/posting/info':
+                    if (self::$batchReplies) {
+                        $key = implode(',', $data['posting_numbers']);
+                        check(isset(self::$batchReplies[$key]), 'Неожиданные номера '.$key);
+                        return ['postings'=>self::$batchReplies[$key]];
+                    }
                     if (array_is_list(self::$posting)) {
                         check($data === ['posting_numbers'=>['post-C','post-B']], 'Номера обеих посылок');
                         return ['postings'=>self::$posting];
@@ -341,11 +387,13 @@ namespace Chestnov\OzonDelivery {
 
 namespace {
     use Bitrix\Main\{Application, Context, Event, EventResult};
+    use Bitrix\Main\Config\Configuration;
+    use Bitrix\Main\Web\HttpClient;
     use Bitrix\Sale\{Order, Shipment};
     use Bitrix\Sale\Delivery\Services\Manager;
-    use Chestnov\OzonDelivery\{Api, Checkout, Courier, Manage, Orders, Shipments, Tracking};
+    use Chestnov\OzonDelivery\{Api, Batch, Checkout, Courier, Manage, Orders, Shipments, Tracking};
 
-    foreach (['access','audit','phone','business','courier','delivery','checkout','manage','shipments','tracking','statusmap','orders'] as $file) {
+    foreach (['access','audit','phone','business','courier','delivery','checkout','manage','shipments','tracking','statusmap','orders','batch','sellertracking'] as $file) {
         require __DIR__.'/../lib/'.$file.'.php';
     }
     function createOrder(int $id, int $sid): Order
@@ -433,6 +481,59 @@ namespace {
     $destination = ['city'=>'Москва', 'street'=>'Тестовая', 'house_number'=>'15', 'apartment'=>'90',
         'latitude'=>'55,751', 'longitude'=>'37.612'];
     $calls = Api::$calls;
+    $lookup = static fn()=>Manage::locate(40, 41, 1, ['latitude'=>'7','longitude'=>'9','phone'=>'private'] + $destination);
+    check(!Courier::canLocate(), 'Без серверного ключа доступен только ручной ввод');
+    rejects($lookup, 'не настроен');
+    Configuration::$key = 'server-only-key';
+    check(Courier::canLocate(), 'Ключ в конфигурации Битрикса');
+    rejects(fn()=>Manage::locate(40, 41, 2, $destination), 'изменилась');
+    rejects(fn()=>Manage::locate(10, 11, 2, $destination), 'курьерской доставки');
+    rejects(fn()=>Manage::locate(40, 41, 1, ['city'=>'Другой'] + $destination), 'Город');
+    rejects(fn()=>Manage::locate(40, 41, 1, ['house_number'=>''] + $destination), 'номер дома');
+    CSaleOrder::$edit = false;
+    rejects($lookup, 'права');
+    CSaleOrder::$edit = true;
+    check(!HttpClient::$requests, 'Недопустимый запрос передан геокодеру');
+    $geoMeta = ['kind'=>'house', 'precision'=>'exact', 'Address'=>[
+        'country_code'=>'RU', 'formatted'=>'Россия, Москва, Тестовая улица, 15',
+        'Components'=>[['kind'=>'locality','name'=>'МОСКВА']],
+    ]];
+    $geoResponse = static function (array $metadata, int $count = 1, string $position = '37.612 55.751') {
+        $object = ['Point'=>['pos'=>$position], 'metaDataProperty'=>['GeocoderMetaData'=>$metadata]];
+        return json_encode(['response'=>['GeoObjectCollection'=>[
+            'metaDataProperty'=>['GeocoderResponseMetaData'=>['found'=>(string)$count]],
+            'featureMember'=>array_fill(0, $count, ['GeoObject'=>$object]),
+        ]]], JSON_THROW_ON_ERROR);
+    };
+    foreach ([0, 403, 429] as $status) {
+        HttpClient::$status = $status;
+        rejects($lookup, 'Поиск Яндекса недоступен');
+    }
+    HttpClient::$status = 200;
+    foreach (['not-json', $geoResponse($geoMeta, 0), $geoResponse($geoMeta, 2),
+        $geoResponse(['precision'=>'near'] + $geoMeta), $geoResponse(['kind'=>'street'] + $geoMeta),
+        $geoResponse(['Address'=>['country_code'=>'KZ', 'formatted'=>'Другой дом']] + $geoMeta),
+        $geoResponse($geoMeta, 1, '37.612')] as $bad) {
+        HttpClient::$body = $bad;
+        rejects($lookup, 'точный адрес');
+    }
+    HttpClient::$body = $geoResponse($geoMeta, 1, '37.612 91.0');
+    rejects($lookup, 'расположение');
+    $differentCity = $geoMeta;
+    $differentCity['Address']['Components'][0]['name'] = 'Другой город';
+    HttpClient::$body = $geoResponse($differentCity);
+    rejects($lookup, 'другой населённый пункт');
+    HttpClient::$body = $geoResponse($geoMeta);
+    $suggestion = $lookup();
+    check($suggestion['formatted'] === $geoMeta['Address']['formatted']
+        && $suggestion['courier']['coordinates'] === ['latitude'=>55.751, 'longitude'=>37.612]
+        && $suggestion['courier']['apartment'] === '90', 'Широта, долгота и квартира после поиска');
+    check(end(HttpClient::$requests) === ['apikey'=>'server-only-key', 'lang'=>'ru_RU', 'format'=>'json', 'results'=>'2',
+        'geocode'=>'Россия, Москва, Тестовая, д. 15'], 'В геокодер переданы лишние данные');
+    check(Api::$calls === $calls && Shipments::find(41) === $courierDraft, 'Поиск отправил запрос в Ozon или записал адрес');
+    $suggestionId = Courier::id($suggestion['courier']);
+    rejects(fn()=>Manage::choose(40, 41, 1, $suggestionId, null, ['street'=>'Другая'] + $destination), 'изменился');
+    Configuration::$key = '';
     rejects(fn()=>Manage::choose(40, 41, 1, '42', null), 'способ доставки');
     rejects(fn()=>Manage::choose(10, 11, 2, '', null, $destination), 'способ доставки');
     rejects(fn()=>Manage::search(40, 41, 124, '', '41'), 'курьера');
@@ -440,7 +541,7 @@ namespace {
     rejects(fn()=>Manage::choose(40, 41, 1, '', null, ['latitude'=>'91'] + $destination), 'расположение');
     rejects(fn()=>Manage::choose(40, 41, 1, '', null, ['house_number'=>''] + $destination), 'номер дома');
     check(Api::$calls === $calls, 'Некорректный адрес отправлен в Ozon');
-    $courierPreview = Manage::choose(40, 41, 1, '', null, $destination);
+    $courierPreview = Manage::choose(40, 41, 1, $suggestionId, null, $destination);
     check(Shipments::find(41) === $courierDraft && $courierOrder->address->getValue() === 'Исходный адрес',
         'Адрес записан до подтверждения');
     $courierId = $courierPreview['id'];
@@ -541,5 +642,34 @@ namespace {
     check($after['STATE']==='MULTI' && $after['REMOTE_STATUS']==='mixed'
         && Tracking::data($after)['numbers']===['post-B','post-C'] && Tracking::allowed($after,'post-B','label')
         && Tracking::allowed($after,'post-C','approve') && count(Api::$writes)===1,'Восстановление обеих посылок без повторной отправки');
-    echo "OK manage: выбор ПВЗ, права, черновик, проверка и смена, ревизии, восстановление без дубля.\n";
+    // Проверяем всю цепочку Batch -> Orders -> Tracking -> Shipments без подмены этих классов.
+    $runBatch = static function (string $action, array $selection): array {
+        return Batch::handle(new class($action, $selection) {
+            public function __construct(private string $action, private array $selection) {}
+            public function isPost(): bool { return true; }
+            public function getPost(string $name): mixed
+            {
+                return ['batch_action'=>$this->action, 'batch_selection'=>$this->selection][$name] ?? null;
+            }
+        });
+    };
+    $calls = Api::$calls;
+    $selection = [21=>(string)$after['REVISION'], 11=>(string)$saved['REVISION']];
+    foreach (['review','labels','cancel','create'] as $action) {
+        check(isset($runBatch($action, $selection)['error']), 'Лишняя групповая операция '.$action);
+    }
+    check(isset($runBatch('refresh', [21=>'1'])['error']) && Api::$calls===$calls, 'Устаревшая ревизия MULTI');
+    Api::$batchReplies = ['post-B,post-C'=>[['status'=>'on_way']+$right], 'post-A'=>[['status'=>'on_way']+$reply]];
+    $batch = $runBatch('refresh', $selection);
+    check(!$batch['results'][21]['ok'] && $batch['results'][11]['ok'] && Shipments::find(21) === $after
+        && Shipments::find(11)['REMOTE_STATUS']==='on_way', 'Неполный ответ не должен менять MULTI или блокировать соседние строки');
+    $selection[11] = (string)Shipments::find(11)['REVISION'];
+    Api::$batchReplies['post-B,post-C'][] = ['status'=>'in_delivery_point'] + $left;
+    $batch = $runBatch('refresh', $selection);
+    $fresh = Shipments::find(21);
+    check($batch['results'][21]['ok'] && $batch['results'][11]['ok'] && $fresh['STATE']==='MULTI'
+        && $fresh['REMOTE_STATUS']==='mixed' && $fresh['REVISION']===$after['REVISION']+1
+        && Tracking::data($fresh)['details']===['post-B'=>'in_delivery_point','post-C'=>'on_way']
+        && count(Api::$writes)===1, 'Статусы обеих посылок и одиночной отгрузки');
+    echo "OK manage: ПВЗ, курьер, геокодер, ревизии, восстановление, групповое обновление MULTI.\n";
 }

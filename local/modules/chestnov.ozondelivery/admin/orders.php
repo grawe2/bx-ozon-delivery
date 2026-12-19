@@ -55,7 +55,7 @@ $error = '';
 $preview = null;
 $reasons = null;
 $showApproval = false;
-$batch = $choice = $found = null;
+$batch = $choice = $found = $located = null;
 $editable = false;
 $candidates = $services = [];
 $draft = false;
@@ -125,6 +125,11 @@ try {
                 $found = Manage::search($orderId, $shipmentId, $delivery, $city, $pointId);
                 break;
             case 'pick_check':
+                if ($scalar('locate_house') === 'Y') {
+                    if (!$courierOrder) throw new RuntimeException('Выберите курьерскую доставку.');
+                    $located = Manage::locate($orderId, $shipmentId, (int)$row['REVISION'], $addressFields);
+                    break;
+                }
                 $choice = Manage::choose($orderId, $shipmentId, (int)$row['REVISION'], $pointId, null, $addressFields);
                 break;
             case 'pick_save':
@@ -220,6 +225,9 @@ if (!$popup) {
     $APPLICATION->SetTitle($newOrder ? 'Выбор ПВЗ Ozon' : ($row ? 'Ozon Доставка · отгрузка №' . $shipmentId : 'Ozon Доставка · заказы'));
     require $_SERVER['DOCUMENT_ROOT'] . '/bitrix/modules/main/include/prolog_admin_after.php';
     echo '<link rel="stylesheet" href="/local/modules/chestnov.ozondelivery/assets/admin-orders.css">';
+    if ($courierOrder && $editable) {
+        echo '<script defer src="/local/modules/chestnov.ozondelivery/assets/admin-orders.js"></script>';
+    }
 }
 $state = static fn(array $data): string => empty($data['POINT_ID']) ? 'Выберите адрес' : (Orders::STATES[$data['STATE']] ?? 'Требуется проверка');
 ?>
@@ -355,7 +363,7 @@ $state = static fn(array $data): string => empty($data['POINT_ID']) ? 'Выбе�
         $begin('approve', $multi ? $number : '');
         $finish('Подтвердить сборку', 'Отправление ' . ($multi ? $number : Orders::posting($row)) . ' собрано и готово к передаче.');
     elseif ($row['STATE'] === 'READY'):
-        if (!$choice && $found === null):
+        if (!$choice && $found === null && !($courierOrder && $action === 'pick_check')):
             $actionButton('preview', 'Проверить и подготовить заказ');
         endif;
     elseif (Manage::canRecover($row)):

@@ -88,6 +88,14 @@
     display: grid; gap: 5px; max-width: 100%; margin: 0;
 }
 .ch-oz-picker input, .ch-oz-picker select {max-width: 100%; min-width: 0; box-sizing: border-box}
+.ch-oz-orders [data-ozon-courier] form[data-operation="pick_check"] {
+    display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr)); gap: 12px;
+}
+.ch-oz-orders [data-ozon-courier] form[data-operation="pick_check"] label {display: grid; gap: 5px; margin: 0}
+.ch-oz-courier-actions, .ch-oz-orders [data-geocode-result] {grid-column: 1 / -1}
+.ch-oz-courier-actions {display: flex; flex-wrap: wrap; align-items: center; gap: 10px}
+.ch-oz-courier-actions small {width: 100%}
+.ch-oz-orders .ch-oz-courier-actions button.adm-btn[name="locate_house"] {color: #155ac4; border-color: #155ac4}
 .ch-oz-orders form[data-operation="recover"] :is(p,h3) {width: 100%; margin: 0}
 .ch-oz-orders form[data-operation="recover"] label:has(input[type="checkbox"]) {display: block}
 .ch-oz-picker a {display: inline-block; margin-bottom: 14px}
