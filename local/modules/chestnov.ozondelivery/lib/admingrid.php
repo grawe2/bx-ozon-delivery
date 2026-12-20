@@ -19,7 +19,7 @@ final class AdminGrid
     {
         Extension::load(['ui.forms', 'ui.alerts', 'ui.buttons', 'ui.buttons.icons', 'main.popup']);
         $asset = Asset::getInstance();
-        $asset->addString('<link rel="stylesheet" href="/local/modules/chestnov.ozondelivery/assets/admin-grid.css?v=154">', true);
+        $asset->addString('<link rel="stylesheet" href="/local/modules/chestnov.ozondelivery/assets/admin-grid.css?v=155">', true);
         $asset->addJs('/local/modules/chestnov.ozondelivery/assets/admin-grid.js');
     }
 

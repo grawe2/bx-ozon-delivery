@@ -241,6 +241,45 @@ final class Accounts
     }
 
     /** Seller ID is immutable. Replacing the private application invalidates the tokens. */
+    public const BUSINESS_GRANT = [
+        'grant_type'=>'client_credentials',
+        'scope'=>['delivery-api.delivery', 'delivery-api.delivery-point', 'delivery-api.order', 'delivery-api.posting'],
+    ];
+    private const CLIENT_PATTERN = '/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/iD';
+
+    /** Test credentials without persisting a grant or changing the active connection. */
+    public static function testBusiness(int $id, string $seller, int $method, string $client, string $secret): array
+    {
+        global $USER;
+        if (!$USER || !$USER->IsAdmin()) {
+            throw new RuntimeException('Проверить подключение может только администратор.');
+        }
+        if ($id < 0 || !preg_match('/^[1-9][0-9]{0,19}$/D', $seller)) {
+            throw new RuntimeException('Проверьте Seller ID.');
+        }
+        if ($method < 1) throw new RuntimeException('Укажите ID метода отгрузки.');
+        if (!preg_match(self::CLIENT_PATTERN, $client)) {
+            throw new RuntimeException('Проверьте Client ID. Ожидается UUID.');
+        }
+        if ($id) {
+            $saved = self::get($id);
+            if ($saved['MODE'] !== 'business' || $saved['SELLER_ID'] !== $seller) {
+                throw new RuntimeException('Проверьте тип кабинета и Seller ID.');
+            }
+            if ($secret === '') {
+                $row = self::record($id);
+                if ($row['CLIENT_ID'] !== $client) {
+                    throw new RuntimeException('Введите Client Secret для нового Client ID.');
+                }
+                $secret = $row['keys']['secret'] ?? '';
+            }
+        }
+        if ($secret === '' || strlen($secret) > 4096) {
+            throw new RuntimeException('Введите Client Secret.');
+        }
+        return Api::testBusiness($client, $secret, $seller, $method);
+    }
+
     public static function save(int $id, string $seller, string $name, string $client, string $secret,
         array $mapping, string $mode, int $methodId, ?string $mappingVersion = null): int
     {
@@ -249,7 +288,7 @@ final class Accounts
         }
         if (!preg_match('/^[1-9][0-9]{0,19}$/D', $seller) || $id < 0
             || $name === '' || mb_strlen($name) > 150
-            || !preg_match('/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/iD', $client)
+            || !preg_match(self::CLIENT_PATTERN, $client)
             || strlen($secret) > 4096) {
             throw new RuntimeException('Проверьте название, Seller ID, Client ID и секрет приложения.');
         }
@@ -387,10 +426,7 @@ final class Accounts
                 return $row['keys']['access'];
             }
             if ($row['MODE'] === 'business') {
-                return self::exchange($row, [
-                    'grant_type' => 'client_credentials',
-                    'scope' => ['delivery-api.delivery', 'delivery-api.delivery-point', 'delivery-api.order', 'delivery-api.posting'],
-                ]);
+                return self::exchange($row, self::BUSINESS_GRANT);
             }
             if (empty($row['keys']['refresh'])) {
                 throw new RuntimeException('Авторизуйте кабинет в Ozon.');

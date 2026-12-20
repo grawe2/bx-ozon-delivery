@@ -173,6 +173,7 @@ namespace Chestnov\OzonDelivery {
     fails(fn() => Accounts::accessToken(1), 'Авторизуйте');
     fails(fn() => Accounts::accessStates([1, 2]), 'администратор');
     fails(fn() => Api::checkConnection(1), 'администратор');
+    fails(fn()=>Accounts::testBusiness(0, '222', 9, $uuid, 'secret'), 'администратор');
     $USER->admin = true;
     $states = Accounts::accessStates([1, 2]);
     check(!$states[1]['canRenew'] && !$states[1]['canCheck'] && $states[1]['status'] === 'Нужна авторизация', 'new Seller');
@@ -333,6 +334,27 @@ namespace Chestnov\OzonDelivery {
         && !str_contains($html, $original[1]['CREDENTIALS']) && !str_contains($html, $uuid), 'no credential exposure');
     check(count(HttpClient::$requests) === $requests + 7, 'listing never reaches Ozon');
     AccountTable::$rows = $original;
+    $before = count(HttpClient::$requests);
+    fails(fn()=>Accounts::testBusiness(0, '222', 9, $uuid, ''), 'Client Secret');
+    fails(fn()=>Accounts::testBusiness(1, '111', 9, $uuid, ''), 'тип кабинета');
+    fails(fn()=>Accounts::testBusiness(0, '222', 0, $uuid, 'secret'), 'метода');
+    fails(fn()=>Accounts::testBusiness(0, '222', 9, 'wrong', 'secret'), 'UUID');
+    check(count(HttpClient::$requests) === $before, 'invalid credentials stay local');
+    $grant = [200, ['access_token'=>token('222'), 'expires_in'=>3600]];
+    HttpClient::$replies = [
+        $grant, [200, ['delivery_points'=>[['shipment_method_ids'=>[9]]]]],
+        $grant, [200, ['delivery_points'=>[]]],
+        [401, ['error'=>'invalid_client','error_description'=>'NOT_FOR_CLIENT']],
+    ];
+    $test = Accounts::testBusiness(0, '222', 9, $uuid, 'NOT_FOR_CLIENT');
+    check($test['ok'] && empty($test['warning']), 'test before save');
+    $partial = Accounts::testBusiness(2, '222', 9, $uuid, '');
+    check($partial['ok'] && $partial['warning'], 'empty sample is inconclusive');
+    $denied = fails(fn()=>Accounts::testBusiness(0, '222', 9, $uuid, 'NOT_FOR_CLIENT'), '401');
+    check(!str_contains(json_encode([$test,$partial,$denied]), 'NOT_FOR_CLIENT'), 'safe draft diagnostic');
+    check(count(HttpClient::$requests) === $before + 5 && AccountTable::$rows === $original, 'draft checks never persist');
+    check(HttpClient::$requests[$before+1][0] === 'https://api-delivery.ozon.ru/v1/delivery-point/list'
+        && HttpClient::$requests[$before+1][1] === ['pagination'=>['limit'=>20]], 'bounded directory read');
     Accounts::save(2, '222', 'Updated', $uuid, '', [], 'business', 15);
     check(BusinessPoints::$reset === 2, 'Reset business points when method changed');
     AccountTable::$rows[2]['CREDENTIALS'] = AccountTable::$rows[1]['CREDENTIALS'];

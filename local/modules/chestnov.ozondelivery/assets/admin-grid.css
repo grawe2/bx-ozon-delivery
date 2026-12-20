@@ -52,3 +52,5 @@
 .ch-oz-settings .main-grid-table {width: 100%; border-collapse: collapse}
 .ch-oz-settings .main-grid-table td {border-bottom: 1px solid #edeef0}
 .ch-oz-settings .main-grid-table thead td {color: #525c69; font-weight: 600}
+
+.ch-oz-settings [data-oz-result][hidden] {display: none !important}

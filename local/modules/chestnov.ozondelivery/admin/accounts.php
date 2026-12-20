@@ -56,6 +56,32 @@ $callback = $request->getQuery('state') !== null || $request->getQuery('code') !
 $agent = '\\' . StatusSync::class . '::agent();';
 $installed = (bool)CAgent::GetList([], ['MODULE_ID'=>Audit::MODULE, 'NAME'=>$agent])->Fetch();
 
+if ($request->isPost() && $request->getPost('operation') === 'test_business') {
+    $APPLICATION->RestartBuffer();
+    header('Content-Type: application/json; charset=UTF-8');
+    header('X-Content-Type-Options: nosniff');
+    try {
+        if (!CMain::IsHTTPS() || !$request->isAjaxRequest() || !check_bitrix_sessid()) {
+            throw new RuntimeException('Обновите страницу и повторите проверку по HTTPS.');
+        }
+        if ($request->getPost('mode') !== 'business') {
+            throw new RuntimeException('Для Seller сначала сохраните кабинет и авторизуйтесь в Ozon.');
+        }
+        $result = Accounts::testBusiness(
+            (int)$scalar($request->getPost('account_id')),
+            $scalar($request->getPost('seller_id')),
+            (int)filter_var($request->getPost('method_id'), FILTER_VALIDATE_INT),
+            $scalar($request->getPost('client_id')),
+            $scalar($request->getPost('client_secret'))
+        );
+    } catch (Throwable $e) {
+        $result = ['ok'=>false, 'message'=>get_class($e) === RuntimeException::class
+            ? $e->getMessage() : 'Не удалось проверить подключение к Ozon.'];
+    }
+    echo json_encode($result, JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE);
+    exit;
+}
+
 // Only offer fields that belong to this particular catalog or SKU infoblock.
 $catalogs = [];
 $ids = array_column(CatalogIblockTable::getList(['select' => ['IBLOCK_ID']])->fetchAll(), 'IBLOCK_ID');
@@ -304,7 +330,7 @@ if ($view === 'matrix') {
     <p><code><?php try { echo $h(Accounts::callback()); } catch (RuntimeException $e) { echo $h($e->getMessage()); } ?></code></p>
     <p>После сохранения нажмите «Авторизовать в Ozon» и выберите компанию с указанным Seller ID.</p>
 <?php else: ?>
-    <p>Введите данные частного приложения Ozon Доставки для бизнеса. После сохранения получите токен и загрузите пункты выдачи.</p>
+    <p>Введите данные приложения и нажмите «Проверить подключение». Проверка не сохраняет кабинет. После сохранения получите токен и загрузите ПВЗ.</p>
 <?php endif; ?>
 </div></div>
 <?php if ($id && isset($accessStates[$id])): $accountState = $accessStates[$id]; ?>
@@ -328,7 +354,7 @@ if ($view === 'matrix') {
         <?php if ($accountState['canRenew']): ?>
             <button type="submit" class="ui-btn ui-btn-light-border" name="operation" value="refresh">Получить новый токен</button>
         <?php endif; ?>
-        <?php if ($accountState['canCheck']): ?>
+        <?php if ($mode === 'seller' && $accountState['canCheck']): ?>
             <button type="submit" class="ui-btn ui-btn-light-border" name="operation" value="probe">Проверить подключение</button>
         <?php endif; ?>
         <?php if ($mode === 'business'): ?>
@@ -395,7 +421,13 @@ if ($view === 'matrix') {
         <?php endforeach; ?>
         </div>
     <?php endif; ?>
+    <?php if ($mode === 'business'): ?>
+        <div data-oz-result role="status" aria-live="polite" hidden><span class="ui-alert-message"></span></div>
+    <?php endif; ?>
     <button class="ui-btn ui-btn-success" type="submit">Сохранить кабинет</button>
+    <?php if ($mode === 'business'): ?>
+        <button type="button" class="ui-btn ui-btn-primary" data-oz-test title="Проверить ключи и доступ к ПВЗ без сохранения кабинета">Проверить подключение</button>
+    <?php endif; ?>
     <a class="ui-btn ui-btn-light-border" href="<?=$h($back)?>">Отмена</a>
 </form>
 <?php if ($id): ?>

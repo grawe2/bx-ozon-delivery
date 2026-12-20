@@ -2,6 +2,45 @@
     'use strict';
     if (window.chestnovOzonGridLoaded) return;
     window.chestnovOzonGridLoaded = true;
+    document.addEventListener('click', async event => {
+        const button = event.target.closest('[data-oz-test]');
+        if (!button || button.disabled) return;
+        const form = button.form;
+        const box = form.querySelector('[data-oz-result]');
+        const message = box.querySelector('.ui-alert-message');
+        const show = (type, text) => {
+            box.className = 'ui-alert ui-alert-' + type;
+            message.textContent = text;
+            box.hidden = false;
+        };
+        for (const name of ['seller_id', 'method_id', 'client_id', 'client_secret']) {
+            const field = form.elements[name];
+            if (!field.reportValidity()) return;
+        }
+        const body = new FormData(form);
+        body.set('operation', 'test_business');
+        body.delete('name');
+        body.delete('mapping_version');
+        const save = form.querySelector('button[type="submit"]');
+        const invalidate = () => { box.hidden = true; };
+        form.addEventListener('input', invalidate, {once:true});
+        save.disabled = button.disabled = true;
+        button.classList.add('ui-btn-wait');
+        show('primary', 'Проверяем доступ к Ozon…');
+        try {
+            const response = await fetch(form.action, {
+                method:'POST', body, credentials:'same-origin', mode:'same-origin',
+                redirect:'error', cache:'no-store', headers:{'X-Requested-With':'XMLHttpRequest'}
+            });
+            const result = await response.json();
+            if (!box.hidden) show(result.ok ? (result.warning ? 'warning' : 'success') : 'danger', result.message);
+        } catch {
+            if (!box.hidden) show('danger', 'Не удалось получить ответ. Проверьте соединение и сессию Битрикса.');
+        } finally {
+            button.classList.remove('ui-btn-wait');
+            save.disabled = button.disabled = false;
+        }
+    });
     document.addEventListener('click', event => {
         const opener = event.target.closest('[data-oz-menu]');
         if (!opener) return;

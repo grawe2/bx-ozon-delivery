@@ -99,6 +99,33 @@ final class Api
         return $results;
     }
 
+    /** Issue a temporary grant and read one bounded page of the directory. */
+    public static function testBusiness(string $client, string $secret, string $seller, int $method): array
+    {
+        global $USER;
+        if (!$USER || !$USER->IsAdmin()) throw new RuntimeException('Требуются права администратора.');
+        $token = self::grant($client, $secret, Accounts::BUSINESS_GRANT, $seller)['access'];
+        $path = '/v1/delivery-point/list';
+        $diagnostic = new ApiDiagnostic();
+        try {
+            $reply = self::request(self::ORIGINS['business'].$path, ['pagination'=>['limit'=>20]], $diagnostic, $token);
+            $points = $reply['delivery_points'] ?? null;
+            if (!is_array($points) || !array_is_list($points)) {
+                throw new RuntimeException('Не удалось прочитать справочник ПВЗ Ozon.');
+            }
+            Audit::request($path, 0, false, null, $diagnostic);
+        } catch (\Throwable $e) {
+            Audit::request($path, 0, false, $e, $diagnostic);
+            throw $e;
+        }
+        foreach ($points as $point) {
+            if (in_array((string)$method, array_map('strval', (array)($point['shipment_method_ids'] ?? [])), true)) {
+                return ['ok'=>true, 'message'=>'Подключение работает. Справочник ПВЗ доступен, метод отгрузки найден.'];
+            }
+        }
+        return ['ok'=>true, 'warning'=>true, 'message'=>'Подключение работает. В первой выборке ПВЗ метод отгрузки не найден. Проверьте его ID в Ozon.'];
+    }
+
     private static function call(int $accountId, string $path, array $data, ?string $uuid): array|string
     {
         $error = null;
