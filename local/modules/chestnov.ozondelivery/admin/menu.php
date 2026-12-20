@@ -7,7 +7,10 @@ if (!$USER || !\Bitrix\Main\Loader::includeModule('chestnov.ozondelivery')
 }
 
 // Bitrix reads admin/menu.php before building global sections. Register only for this request.
-\Bitrix\Main\Page\Asset::getInstance()->addCss('/local/modules/chestnov.ozondelivery/assets/admin-menu.css');
+\Bitrix\Main\Page\Asset::getInstance()->addString(
+    '<link rel="stylesheet" href="/local/modules/chestnov.ozondelivery/assets/admin-menu.css?v=142">',
+    true
+);
 AddEventHandler('main', 'OnBuildGlobalMenu', static function (array &$sections): void {
     $sections['global_menu_chestnov_ozon'] = [
         'menu_id'=>'chestnov_ozon',

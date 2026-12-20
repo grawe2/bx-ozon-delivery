@@ -19,7 +19,10 @@ namespace Bitrix\Main\Page {
     final class Asset
     {
         public static function getInstance(): self { return new self(); }
-        public function addCss(string $path): void { check(is_file(dirname(__DIR__, 4).$path), 'menu CSS'); }
+        public function addString(string $link, bool $unique): void
+        {
+            check($unique && str_contains($link, '/assets/admin-menu.css') && is_file(__DIR__.'/../assets/admin-menu.css'), 'menu CSS');
+        }
     }
 }
 
