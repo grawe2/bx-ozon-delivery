@@ -136,6 +136,10 @@ if (($request->isPost() && $request->getPost('operation') !== null) || $callback
             };
             if ($tab !== '') $returnList['ozSettings_active_tab'] = $tab;
             switch ($action) {
+                case 'prepare_key':
+                    Accounts::prepareKey();
+                    $message = 'Ключ шифрования Ozon готов. Теперь можно сохранить кабинет.';
+                    break;
                 case 'update_check':
                 case 'update_apply':
                     $token = $scalar($request->getPost('release_token'));
@@ -268,6 +272,19 @@ if (is_array($notice)) {
         CAdminMessage::ShowMessage(['TYPE'=>$check['ok'] ? 'OK' : 'ERROR',
             'MESSAGE'=>$h('Кабинет №'.(int)$notice[3].' · '.$check['message']), 'HTML'=>false]);
     }
+}
+$keyProblem = Accounts::keyProblem();
+if ($keyProblem !== '' && !$section && $view === 'list') {
+    if ($keyProblem !== Accounts::KEY_PENDING) {
+        CAdminMessage::ShowMessage(['TYPE'=>'ERROR','MESSAGE'=>$h($keyProblem),'HTML'=>false]);
+    }
+    if (!$editing && $keyProblem === Accounts::KEY_PENDING): ?>
+        <form class="ch-oz-toolbar" method="post" action="<?=$h($listUrl())?>">
+            <?=bitrix_sessid_post()?>
+            <button type="submit" class="ui-btn ui-btn-primary" name="operation" value="prepare_key">Создать ключ шифрования Ozon</button>
+            <span>Модуль сохранит ключ вне корня сайта. При первом сохранении кабинета ключ создаётся автоматически.</span>
+        </form>
+    <?php endif;
 }
 $back = $listUrl(['view'=>'list']);
 ?>

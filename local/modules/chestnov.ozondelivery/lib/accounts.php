@@ -462,19 +462,85 @@ final class Accounts
         }
     }
 
-    private static function key(): string
+    public const KEY_PENDING = 'При первом сохранении кабинета модуль создаст ключ шифрования Ozon.';
+
+    private static function keyFile(): string
     {
+        $root = $_SERVER['DOCUMENT_ROOT'] ?? '';
+        $root = $root !== '' ? @realpath($root) : false;
+        if (!$root || dirname($root) === $root) {
+            throw new RuntimeException('Не определён корень сайта. Задайте CHESTNOV_OZON_KEY для сайта и cron.');
+        }
+        return dirname($root).'/.chestnov-ozon-'.substr(hash('sha256', basename($root)), 0, 16).'.key';
+    }
+
+    private static function key(bool $create = false): string
+    {
+        if (!extension_loaded('openssl') || !function_exists('openssl_encrypt') || !function_exists('openssl_decrypt')
+            || !function_exists('openssl_get_cipher_methods') || !in_array('aes-256-gcm', openssl_get_cipher_methods(), true)) {
+            throw new RuntimeException('В PHP требуется OpenSSL с поддержкой AES-256-GCM. Проверьте расширения PHP на хостинге.');
+        }
         $secret = getenv('CHESTNOV_OZON_KEY') ?: (Configuration::getValue('crypto')['crypto_key'] ?? '');
-        if (!is_string($secret) || strlen($secret) < 32 || !extension_loaded('openssl')) {
-            throw new RuntimeException('Требуются OpenSSL и постоянный ключ CHESTNOV_OZON_KEY или crypto.crypto_key длиной от 32 символов.');
+        $file = !empty($_SERVER['DOCUMENT_ROOT']) ? self::keyFile() : null;
+        if (!is_string($secret) || strlen($secret) < 32 || ($file && @is_file($file))) {
+            $file ??= self::keyFile();
+            if (@is_link($file)) throw new RuntimeException('Файл ключа Ozon не должен быть ссылкой.');
+            if (!@is_file($file)) {
+                if (AccountTable::getCount([]) > 0) {
+                    throw new RuntimeException('В базе есть кабинеты Ozon. Восстановите прежний ключ шифрования из резервной копии.');
+                }
+                if (!$create) throw new RuntimeException(self::KEY_PENDING);
+                $data = bin2hex(random_bytes(32));
+                $mask = umask(0077);
+                try {
+                    $handle = @fopen($file, 'xb');
+                } finally {
+                    umask($mask);
+                }
+                if (!$handle) {
+                    throw new RuntimeException('Нет доступа для создания ключа вне корня сайта. Задайте CHESTNOV_OZON_KEY длиной от 32 символов для PHP и cron.');
+                }
+                try {
+                    if (!@chmod($file, 0600) || @fwrite($handle, $data) !== 64 || !@fflush($handle)) {
+                        throw new RuntimeException('Не удалось записать закрытый файл ключа Ozon. Проверьте доступ и свободное место.');
+                    }
+                } finally {
+                    fclose($handle);
+                }
+            }
+            if (DIRECTORY_SEPARATOR === '/' && ((@fileperms($file) ?: 0777) & 0077)) {
+                throw new RuntimeException('Для файла ключа Ozon установите права 0600.');
+            }
+            $secret = @file_get_contents($file, false, null, 0, 65);
+            if (!is_string($secret) || !preg_match('/^[a-f0-9]{64}$/D', $secret)) {
+                throw new RuntimeException('Файл ключа Ozon недоступен или повреждён. Проверьте права и резервную копию.');
+            }
         }
         return hash_hkdf('sha256', $secret, 32, 'chestnov.ozondelivery/v1');
     }
 
+    public static function prepareKey(): void
+    {
+        global $USER;
+        if (!$USER || !$USER->IsAdmin()) throw new RuntimeException('Требуются права администратора.');
+        self::key(true);
+    }
+
+    public static function keyProblem(): string
+    {
+        try {
+            self::key();
+            return '';
+        } catch (RuntimeException $e) {
+            return $e->getMessage();
+        }
+    }
+
     private static function encrypt(array $row, array $values): string
     {
+        $key = self::key(true);
         $nonce = random_bytes(12);
-        $data = openssl_encrypt(json_encode($values, JSON_THROW_ON_ERROR), 'aes-256-gcm', self::key(),
+        $data = openssl_encrypt(json_encode($values, JSON_THROW_ON_ERROR), 'aes-256-gcm', $key,
             OPENSSL_RAW_DATA, $nonce, $tag, $row['MODE'] . '/' . $row['SELLER_ID'] . '/' . $row['CLIENT_ID']);
         if ($data === false) {
             throw new RuntimeException('Не удалось зашифровать ключи Ozon.');
@@ -497,7 +563,8 @@ final class Accounts
         $raw = base64_decode((string)($row['CREDENTIALS'] ?? ''), true);
         $json = false;
         if ($raw !== false && strlen($raw) > 28) {
-            $json = openssl_decrypt(substr($raw, 28), 'aes-256-gcm', self::key(), OPENSSL_RAW_DATA,
+            $key = self::key();
+            $json = openssl_decrypt(substr($raw, 28), 'aes-256-gcm', $key, OPENSSL_RAW_DATA,
                 substr($raw, 0, 12), substr($raw, 12, 16), $row['MODE'] . '/' . $row['SELLER_ID'] . '/' . $row['CLIENT_ID']);
         }
         if ($json === false) {

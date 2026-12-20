@@ -15,6 +15,10 @@ namespace {
 }
 
 namespace Bitrix\Main\Config {
+    final class Configuration {
+        public static string $crypto = "";
+        public static function getValue(string $key): array { return ["crypto_key"=>self::$crypto]; }
+    }
     final class Option
     {
         public static function get(string $module, string $key, string $default): string { return $default; }
@@ -158,6 +162,37 @@ namespace Chestnov\OzonDelivery {
         public function IsAdmin(): bool { return $this->admin; }
     };
     $uuid = '11111111-2222-4333-a444-555555555555';
+    $envKey = getenv('CHESTNOV_OZON_KEY');
+    putenv('CHESTNOV_OZON_KEY');
+    $private = sys_get_temp_dir().'/ch-oz-key-'.bin2hex(random_bytes(6));
+    mkdir($private.'/public_html', 0700, true);
+    $_SERVER['DOCUMENT_ROOT'] = $private.'/public_html';
+    $file = $private.'/.chestnov-ozon-'.substr(hash('sha256','public_html'),0,16).'.key';
+    try {
+        check(Accounts::keyProblem() === Accounts::KEY_PENDING && !file_exists($file), 'read-only check');
+        fails(fn()=>Accounts::prepareKey(), 'администратора');
+        $USER->admin = true;
+        Accounts::save(0, '111', 'Key test', $uuid, 'secret', [], 'seller', 0);
+        check(is_file($file) && Accounts::accessStates([1])[1]['readable'], 'automatic key');
+        $digest = hash_file('sha256', $file);
+        Accounts::prepareKey();
+        check(hash_file('sha256', $file) === $digest, 'reuse key');
+        unlink($file);
+        fails(fn()=>Accounts::prepareKey(), 'Восстановите');
+        check(!file_exists($file), 'never replace missing key');
+        AccountTable::$rows = [];
+        \Bitrix\Main\Config\Configuration::$crypto = $envKey;
+        Accounts::prepareKey();
+        check(!file_exists($file), 'existing Bitrix key');
+    } finally {
+        if (is_file($file)) unlink($file);
+        rmdir($private.'/public_html');
+        rmdir($private);
+        unset($_SERVER['DOCUMENT_ROOT']);
+        putenv('CHESTNOV_OZON_KEY='.$envKey);
+        $USER->admin = false;
+        AccountTable::$rows = [];
+    }
     $seller = Accounts::save(0, '111', 'First', $uuid, 'NOT_FOR_CLIENT', [12 => 123, 13 => 'XML_ID'], 'seller', 0);
     $business = Accounts::save(0, '222', 'Second', $uuid, 'NOT_FOR_CLIENT', [5 => 'ID'], 'business', 9);
     check(array_keys(Accounts::all()) === [1, 2], 'Cabinet list');
