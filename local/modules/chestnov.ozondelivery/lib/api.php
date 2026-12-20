@@ -39,6 +39,25 @@ final class Api
         return self::call($id, '/v1/posting/label', ['posting_number' => $postingNumber], null);
     }
 
+    public static function testSeller(int $id): array
+    {
+        $state = Accounts::accessStates([$id])[$id] ?? null;
+        if (!$state || Accounts::get($id)['MODE'] !== 'seller') {
+            throw new RuntimeException('Выберите сохранённый кабинет Seller.');
+        }
+        if (!$state['readable']) {
+            return ['ok'=>false, 'message'=>'Не удалось прочитать данные кабинета. Проверьте ключ шифрования Ozon.'];
+        }
+        if (!$state['canCheck']) {
+            return ['ok'=>false, 'warning'=>true, 'message'=>$state['status'].'. '
+                . ($state['canRenew'] ? 'Нажмите «Получить новый токен».' : 'Нажмите «Авторизовать в Ozon» и выберите компанию с указанным Seller ID.')
+                . ' Затем повторите проверку. Запросы к Ozon не отправлялись.'];
+        }
+        $checks = self::checkConnection($id);
+        return ['ok'=>!in_array(false, array_column($checks, 'ok'), true),
+            'message'=>implode("\n", array_column($checks, 'message'))];
+    }
+
     /** Admin-initiated read probes only. Never renew a grant, retry a request or look up a real order. */
     public static function checkConnection(int $id): array
     {

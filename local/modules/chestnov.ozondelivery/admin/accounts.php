@@ -56,7 +56,7 @@ $callback = $request->getQuery('state') !== null || $request->getQuery('code') !
 $agent = '\\' . StatusSync::class . '::agent();';
 $installed = (bool)CAgent::GetList([], ['MODULE_ID'=>Audit::MODULE, 'NAME'=>$agent])->Fetch();
 
-if ($request->isPost() && $request->getPost('operation') === 'test_business') {
+if ($request->isPost() && in_array($request->getPost('operation'), ['test_business', 'test_seller'], true)) {
     $APPLICATION->RestartBuffer();
     header('Content-Type: application/json; charset=UTF-8');
     header('X-Content-Type-Options: nosniff');
@@ -64,16 +64,20 @@ if ($request->isPost() && $request->getPost('operation') === 'test_business') {
         if (!CMain::IsHTTPS() || !$request->isAjaxRequest() || !check_bitrix_sessid()) {
             throw new RuntimeException('Обновите страницу и повторите проверку по HTTPS.');
         }
-        if ($request->getPost('mode') !== 'business') {
-            throw new RuntimeException('Для Seller сначала сохраните кабинет и авторизуйтесь в Ozon.');
+        if ($request->getPost('operation') === 'test_seller') {
+            $result = Api::testSeller((int)$scalar($request->getPost('account_id')));
+        } else {
+            if ($request->getPost('mode') !== 'business') {
+                throw new RuntimeException('Для Seller сначала сохраните кабинет и авторизуйтесь в Ozon.');
+            }
+            $result = Accounts::testBusiness(
+                (int)$scalar($request->getPost('account_id')),
+                $scalar($request->getPost('seller_id')),
+                (int)filter_var($request->getPost('method_id'), FILTER_VALIDATE_INT),
+                $scalar($request->getPost('client_id')),
+                $scalar($request->getPost('client_secret'))
+            );
         }
-        $result = Accounts::testBusiness(
-            (int)$scalar($request->getPost('account_id')),
-            $scalar($request->getPost('seller_id')),
-            (int)filter_var($request->getPost('method_id'), FILTER_VALIDATE_INT),
-            $scalar($request->getPost('client_id')),
-            $scalar($request->getPost('client_secret'))
-        );
     } catch (Throwable $e) {
         $result = ['ok'=>false, 'message'=>get_class($e) === RuntimeException::class
             ? $e->getMessage() : 'Не удалось проверить подключение к Ozon.'];
@@ -371,8 +375,9 @@ if ($view === 'matrix') {
         <?php if ($accountState['canRenew']): ?>
             <button type="submit" class="ui-btn ui-btn-light-border" name="operation" value="refresh">Получить новый токен</button>
         <?php endif; ?>
-        <?php if ($mode === 'seller' && $accountState['canCheck']): ?>
-            <button type="submit" class="ui-btn ui-btn-light-border" name="operation" value="probe">Проверить подключение</button>
+        <?php if ($mode === 'seller'): ?>
+            <button type="button" class="ui-btn ui-btn-primary" data-oz-test="seller" title="Проверить сохранённый кабинет без изменения настроек">Проверить подключение</button>
+            <div data-oz-result role="status" aria-live="polite" hidden><span class="ui-alert-message" style="white-space:pre-line"></span></div>
         <?php endif; ?>
         <?php if ($mode === 'business'): ?>
             <button type="submit" class="ui-btn ui-btn-light-border" name="operation" value="sync">Загрузить ещё ПВЗ</button>

@@ -13,18 +13,20 @@
             message.textContent = text;
             box.hidden = false;
         };
-        for (const name of ['seller_id', 'method_id', 'client_id', 'client_secret']) {
+        const seller = button.dataset.ozTest === 'seller';
+        for (const name of seller ? [] : ['seller_id', 'method_id', 'client_id', 'client_secret']) {
             const field = form.elements[name];
             if (!field.reportValidity()) return;
         }
         const body = new FormData(form);
-        body.set('operation', 'test_business');
+        body.set('operation', seller ? 'test_seller' : 'test_business');
+        body.delete('extended_fbs');
         body.delete('name');
         body.delete('mapping_version');
-        const save = form.querySelector('button[type="submit"]');
+        const controls = Array.from(form.querySelectorAll('button:enabled'));
         const invalidate = () => { box.hidden = true; };
         form.addEventListener('input', invalidate, {once:true});
-        save.disabled = button.disabled = true;
+        controls.forEach(control => { control.disabled = true; });
         button.classList.add('ui-btn-wait');
         show('primary', 'Проверяем доступ к Ozon…');
         try {
@@ -33,12 +35,12 @@
                 redirect:'error', cache:'no-store', headers:{'X-Requested-With':'XMLHttpRequest'}
             });
             const result = await response.json();
-            if (!box.hidden) show(result.ok ? (result.warning ? 'warning' : 'success') : 'danger', result.message);
+            if (!box.hidden) show(result.warning ? 'warning' : (result.ok ? 'success' : 'danger'), result.message);
         } catch {
             if (!box.hidden) show('danger', 'Не удалось получить ответ. Проверьте соединение и сессию Битрикса.');
         } finally {
             button.classList.remove('ui-btn-wait');
-            save.disabled = button.disabled = false;
+            controls.forEach(control => { control.disabled = false; });
         }
     });
     document.addEventListener('click', event => {

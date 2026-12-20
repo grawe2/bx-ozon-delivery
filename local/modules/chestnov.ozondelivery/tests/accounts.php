@@ -207,10 +207,14 @@ namespace Chestnov\OzonDelivery {
     fails(fn() => Api::post(2, '/v1/order/create', []), 'UUID');
     fails(fn() => Accounts::accessToken(1), 'Авторизуйте');
     fails(fn() => Accounts::accessStates([1, 2]), 'администратор');
+    fails(fn() => Api::testSeller(1), 'администратор');
     fails(fn() => Api::checkConnection(1), 'администратор');
     fails(fn()=>Accounts::testBusiness(0, '222', 9, $uuid, 'secret'), 'администратор');
     $USER->admin = true;
     $states = Accounts::accessStates([1, 2]);
+    $beforeProbe = count(HttpClient::$requests);
+    check(str_contains(Api::testSeller(1)['message'], 'Авторизовать в Ozon') && count(HttpClient::$requests) === $beforeProbe, 'Seller before OAuth');
+    fails(fn()=>Api::testSeller(2), 'Seller');
     check(!$states[1]['canRenew'] && !$states[1]['canCheck'] && $states[1]['status'] === 'Нужна авторизация', 'new Seller');
     check($states[2]['canRenew'] && !$states[2]['canCheck'] && str_contains($states[2]['renewal'], 'не нужен'), 'new Business');
     fails(fn()=>Api::checkConnection(1), 'действующий токен');
@@ -343,6 +347,7 @@ namespace Chestnov\OzonDelivery {
     check($soon['status'] === 'Срок истекает' && str_contains($soon['remaining'], 'сек.'), 'seconds remaining');
     AccountTable::$rows[1]['EXPIRES_AT'] = time() - 1;
     $expired = Accounts::accessStates([1])[1];
+    check(str_contains(Api::testSeller(1)['message'], 'Получить новый токен'), 'expired Seller probe');
     check(!$expired['canCheck'] && $expired['canRenew'] && $expired['status'] === 'Срок истёк', 'expired Seller');
     fails(fn()=>Api::checkConnection(1), 'действующий токен');
     check(count(HttpClient::$requests) === $requests + 7, 'no HTTP for expired token');
