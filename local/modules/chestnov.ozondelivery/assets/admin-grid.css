@@ -1,0 +1,54 @@
+#bx-admin-prefix .ch-oz-toolbar, #bx-admin-prefix .ch-oz-order-search {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 12px 20px;
+    background: #fff;
+    padding: 14px;
+    margin-bottom: 18px;
+}
+.ch-oz-toolbar .ui-btn, .ch-oz-order-search .ui-btn {margin: 0}
+.ch-oz-toolbar .ch-oz-last-run {font-size: 12px; color: #525c69}
+.ch-oz-toolbar .ch-oz-spacer {margin-left: auto}
+.ch-oz-grid-filter {max-width: 420px; margin-bottom: 18px}
+.ch-oz-grid-filter .main-ui-filter-search {width: 100%; box-sizing: border-box}
+#bx-admin-prefix .ch-oz-order-search[hidden], .ch-oz-toolbar [hidden] {display: none !important}
+.ch-oz-toolbar [role="alert"] {color: #b20e0e}
+.ch-oz-orders .main-grid-container {overflow-wrap: normal}
+.ch-oz-settings {background: white; padding: 18px; margin: 0 0 18px}
+.ch-oz-settings .ui-btn {margin: 4px 8px 4px 0}
+.ch-oz-settings .adm-list-table-wrap {overflow-x: auto}
+.ch-oz-orders .ui-btn {vertical-align: middle}
+
+.ch-oz-toolbar .ui-btn.ui-btn-primary {margin-left: 0}
+.ch-oz-toolbar [data-oz-item] {display: none}
+.ch-oz-settings h3 {margin-top: 0}
+
+.ch-oz-fields {
+    display: grid;
+    grid-template-columns: minmax(180px, 280px) minmax(240px, 520px);
+    align-items: center;
+    gap: 12px 24px;
+    margin: 18px 0 24px;
+}
+.ch-oz-fields > * {min-width: 0; overflow-wrap: anywhere}
+.ch-oz-settings .ui-alert p {margin: 4px 0}
+.ch-oz-fields small {display: block; margin-top: 6px; color: #525c69}
+#bx-admin-prefix .ch-oz-toolbar {margin-bottom: 0}
+.ch-oz-toolbar + .ch-oz-settings {margin-top: 18px}
+@media (max-width: 1000px) {
+    .ch-oz-fields {grid-template-columns: 1fr; gap: 8px}
+}
+
+.ch-oz-fields > .ui-ctl {margin-left: 0}
+.ch-oz-fields .ui-ctl {margin-bottom: 0}
+.ch-oz-shipment-grid .main-grid-cell-head[data-name],
+.ch-oz-shipment-grid .main-grid-cell-head[data-name] .main-grid-cell-inner {min-width: 132px}
+.ch-oz-shipment-grid .main-grid-cell-head[data-name="UPDATED_AT"] {min-width: 145px}
+
+.ch-oz-settings .main-grid-container {overflow-x: auto}
+.ch-oz-settings .main-grid-table td {padding: 10px 15px}
+
+.ch-oz-settings .main-grid-table {width: 100%; border-collapse: collapse}
+.ch-oz-settings .main-grid-table td {border-bottom: 1px solid #edeef0}
+.ch-oz-settings .main-grid-table thead td {color: #525c69; font-weight: 600}

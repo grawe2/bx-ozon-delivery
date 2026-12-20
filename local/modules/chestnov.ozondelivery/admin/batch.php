@@ -9,7 +9,7 @@ use Chestnov\OzonDelivery\Orders;
 if (!isset($list, $esc, $url, $orderId, $page) || !Access::canUse()) {
     return;
 }
-$batchUrl = $url(['order_id' => $orderId, 'page' => $page]);
+$batchUrl ??= $url(['order_id' => $orderId, 'page' => $page]);
 ?>
 <?php if (!empty($batch['error'])): ?>
     <p role="alert" class="adm-info-message adm-info-message-red"><?= $esc($batch['error']) ?></p>
@@ -32,10 +32,11 @@ $batchUrl = $url(['order_id' => $orderId, 'page' => $page]);
             <?php endforeach; ?>
         </ul>
         <label><input type="checkbox" name="batch_confirm" value="Y" required> Подтверждаю сборку всех перечисленных отправлений в Ozon</label>
-        <button type="submit" class="adm-btn-save">Передать подтверждение в Ozon</button>
+        <button type="submit" class="ui-btn ui-btn-success">Передать подтверждение в Ozon</button>
         <a href="<?= $esc($batchUrl) ?>">Вернуться без отправки</a>
     </form>
 <?php endif; ?>
+<?php if (isset($grid)) return; ?>
 <form id="ch-oz-batch" method="post" action="<?= $esc($batchUrl) ?>">
     <?= bitrix_sessid_post() ?>
     <p>Отметьте до <?= Batch::LIMIT ?> отгрузок одного типа на этой странице.

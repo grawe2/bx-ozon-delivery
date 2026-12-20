@@ -46,38 +46,58 @@ final class Shipments
         return ShipmentRecordTable::getCount(['=ACCOUNT_ID' => $id]) > 0;
     }
 
-    public static function page(int $orderId, int $page): array
+    public static function page(int $orderId, int $page, array $search = [], array $sort = []): array
     {
         global $USER;
         if (!Access::canUse() || ($orderId && !Access::canView($orderId))) {
             throw new RuntimeException('Нет доступа к отправлениям заказа.');
         }
-        if (!$orderId && !$USER->IsAdmin()) {
-            return self::employeePage($page);
-        }
         $filter = $orderId > 0 ? ['=ORDER_ID' => $orderId] : [];
+        foreach (['ORDER_ID','SHIPMENT_ID','ACCOUNT_ID'] as $name) {
+            if (($search[$name] ?? '') !== '') {
+                $filter[] = ['='.$name=>max(0, (int)$search[$name])];
+            }
+        }
+        if (!empty($search['STATE']) && isset(Orders::STATES[$search['STATE']])) {
+            $filter['=STATE'] = $search['STATE'];
+        }
+        $find = trim((string)($search['FIND'] ?? ''));
+        if ($find !== '') {
+            $any = ['LOGIC'=>'OR', '%OZON_NUMBER'=>$find, '%ADDRESS'=>$find, '%POINT_ID'=>$find];
+            if (ctype_digit($find)) $any += ['=ORDER_ID'=>(int)$find, '=SHIPMENT_ID'=>(int)$find];
+            $filter[] = $any;
+        }
+        $key = array_key_first($sort);
+        $order = in_array($key, ['SHIPMENT_ID','ORDER_ID','UPDATED_AT','STATE','ACCOUNT_ID','OZON_NUMBER'], true)
+            ? [$key=>$sort[$key] === 'ASC' ? 'ASC' : 'DESC'] : [];
+        $order += ['SHIPMENT_ID'=>'DESC'];
+        if (!$orderId && !$USER->IsAdmin()) {
+            return self::employeePage($page, $filter, $order);
+        }
         $total = ShipmentRecordTable::getCount($filter);
         $pages = max(1, (int)ceil($total / self::PAGE_SIZE));
         $page = max(1, min($pages, $page));
         $rows = ShipmentRecordTable::getList([
-            'filter' => $filter, 'order' => ['SHIPMENT_ID' => 'DESC'],
+            'filter' => $filter, 'order' => $order,
             'limit' => self::PAGE_SIZE, 'offset' => ($page - 1) * self::PAGE_SIZE,
         ])->fetchAll();
         return compact('rows', 'total', 'page', 'pages');
     }
 
     /** Return only visible rows. Stop at one extra result rather than reveal global totals. */
-    private static function employeePage(int $page): array
+    private static function employeePage(int $page, array $filter, array $order): array
     {
         $page = max(1, $page);
-        $cursor = 0;
+        $cursor = $offset = 0;
+        $byId = $order === ['SHIPMENT_ID'=>'DESC'];
         $skip = ($page - 1) * self::PAGE_SIZE;
         $rows = [];
         do {
             $chunk = ShipmentRecordTable::getList([
-                'select'=>['SHIPMENT_ID', 'ORDER_ID'], 'order'=>['SHIPMENT_ID'=>'DESC'],
-                'limit'=>250, 'filter'=>$cursor ? ['<SHIPMENT_ID'=>$cursor] : [],
+                'select'=>['SHIPMENT_ID', 'ORDER_ID'], 'order'=>$order, 'offset'=>$byId ? 0 : $offset,
+                'limit'=>250, 'filter'=>($byId && $cursor ? ['<SHIPMENT_ID'=>$cursor] : []) + $filter,
             ])->fetchAll();
+            $offset += count($chunk);
             $allowed = array_flip(Access::visibleOrderIds(array_column($chunk, 'ORDER_ID')));
             foreach ($chunk as $entry) {
                 $cursor = (int)$entry['SHIPMENT_ID'];
@@ -98,7 +118,7 @@ final class Shipments
         $ids = $rows;
         $rows = $ids ? ShipmentRecordTable::getList([
             'filter'=>['@SHIPMENT_ID'=>array_keys($ids), '@ORDER_ID'=>array_values($ids)],
-            'order'=>['SHIPMENT_ID'=>'DESC'], 'limit'=>self::PAGE_SIZE,
+            'order'=>$order, 'limit'=>self::PAGE_SIZE,
         ])->fetchAll() : [];
         return compact('rows', 'page', 'pages') + ['total'=>null];
     }

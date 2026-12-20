@@ -119,11 +119,13 @@ final class Accounts
     }
 
     /** List fields only. Catalog mappings do not need OAuth data. */
-    public static function page(string $query, string $sort, string $direction, int $page, bool $sellers = false): array
+    public static function page(string $query, string $sort, string $direction, int $page, bool $sellers = false, string $mode = '', string $sellerId = ''): array
     {
         $sort = in_array($sort, ['ID', 'NAME', 'SELLER_ID', 'MODE', 'EXPIRES_AT'], true) ? $sort : 'NAME';
         $direction = $direction === 'DESC' ? 'DESC' : 'ASC';
         $filter = $sellers ? ['=MODE'=>'seller'] : [];
+        if (!$sellers && in_array($mode, ['seller','business'], true)) $filter['=MODE'] = $mode;
+        if ($sellerId !== '') $filter['=SELLER_ID'] = $sellerId;
         $query = mb_substr(trim($query), 0, 100);
         if ($query !== '') {
             $filter[] = ['LOGIC'=>'OR', '%NAME'=>$query, '%SELLER_ID'=>$query];

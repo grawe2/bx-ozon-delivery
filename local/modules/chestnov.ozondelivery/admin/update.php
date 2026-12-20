@@ -18,7 +18,7 @@ try {
         Данные заказов и кабинетов не передаются.</p>
     <form method="post" action="<?= $h($listUrl()) ?>">
         <?= bitrix_sessid_post() ?>
-        <button type="submit" class="adm-btn" name="operation" value="update_check">Проверить обновления</button>
+        <button type="submit" class="ui-btn ui-btn-light-border" name="operation" value="update_check">Проверить обновления</button>
     </form>
     <?php if ($releasePlan):
         $changes = $releasePlan['changes'];
@@ -47,7 +47,7 @@ try {
                     <label><input type="checkbox" name="confirm" value="Y" required autocomplete="off">
                         Проверил изменения и подтверждаю установку версии <?= $h($releasePlan['to']['version']) ?>.</label>
                 <?php endif; ?>
-                <button class="adm-btn-save" type="submit"><?= $resume ? 'Продолжить обновление' : 'Установить обновление' ?></button>
+                <button class="ui-btn ui-btn-success" type="submit"><?= $resume ? 'Продолжить обновление' : 'Установить обновление' ?></button>
             </form>
             <?php if ($auto): ?><script src="/local/modules/chestnov.ozondelivery/assets/update.js" defer></script><?php endif; ?>
         <?php else: ?>

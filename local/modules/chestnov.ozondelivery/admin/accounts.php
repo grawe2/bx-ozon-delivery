@@ -8,6 +8,7 @@ use Bitrix\Main\Application;
 use Bitrix\Main\Context;
 use Bitrix\Main\Loader;
 use Chestnov\OzonDelivery\Accounts;
+use Chestnov\OzonDelivery\AdminGrid;
 use Chestnov\OzonDelivery\Api;
 use Chestnov\OzonDelivery\BusinessPoints;
 use Chestnov\OzonDelivery\GithubUpdate;
@@ -84,7 +85,7 @@ $catalogPages = max(1, (int)ceil(count($catalogs) / 40));
 $catalogPage = min($catalogPage, $catalogPages);
 $matrixCatalogs = array_slice($catalogs, ($catalogPage - 1) * 40, 40, true);
 
-if ($request->isPost() || $callback) {
+if (($request->isPost() && $request->getPost('operation') !== null) || $callback) {
     $message = '';
     $error = false;
     $checks = $returnList = [];
@@ -222,7 +223,12 @@ $id = (int)($record['ID'] ?? 0);
 $mode = $record['MODE'] ?? ($request->getQuery('mode') === 'business' ? 'business' : 'seller');
 $modes = ['seller' => 'Ozon Seller (FBO/FBS)', 'business' => 'Ozon Доставка для бизнеса'];
 $editing = $view === 'list' && ($id || isset($modes[$scalar($request->getQuery('mode'))]));
+$sections = ['oz_status'=>'Статусы заказов', 'oz_agent'=>'Агент и журнал', 'oz_update'=>'Обновление'];
+$section = $scalar($request->getQuery('ozSettings_active_tab'));
+if (!isset($sections[$section]) || $editing || $view !== 'list') $section = '';
+AdminGrid::load();
 $APPLICATION->SetTitle(match (true) {
+    $section !== '' => 'Ozon Доставка — ' . $sections[$section],
     $editing => ($id ? 'Изменение кабинета' : 'Новый кабинет') . ' · ' . $modes[$mode],
     $view === 'matrix' => 'Сопоставление каталогов Seller',
     default => 'Ozon Доставка — подключения',
@@ -238,35 +244,40 @@ if (is_array($notice)) {
     }
 }
 $back = $listUrl(['view'=>'list']);
-$menu = [];
-if ($editing || $view !== 'list') {
-    $menu[] = ['TEXT'=>'К списку кабинетов', 'LINK'=>$back, 'ICON'=>'btn_list'];
-} else {
-    $menu[] = ['TEXT'=>'Добавить кабинет', 'ICON'=>'btn_new', 'MENU'=>[
-        ['TEXT'=>$modes['seller'], 'LINK'=>$listUrl(['mode'=>'seller'])],
-        ['TEXT'=>$modes['business'], 'LINK'=>$listUrl(['mode'=>'business'])],
-    ]];
-    $menu[] = ['TEXT'=>'Сопоставить каталоги Seller', 'LINK'=>$listUrl(['view'=>'matrix','page'=>1])];
-}
-(new CAdminContextMenu($menu))->Show();
-
+?>
+<div class="ch-oz-toolbar">
+    <?php if ($editing || $view === 'matrix' || $section): ?>
+        <a class="ui-btn ui-btn-light-border" href="<?=$h($back)?>">К списку кабинетов</a>
+    <?php else: ?>
+        <button type="button" class="ui-btn ui-btn-primary ui-btn-dropdown" data-oz-menu="ozAccounts">Добавить кабинет</button>
+        <?php foreach ($modes as $type=>$name): ?>
+            <a hidden data-oz-item href="<?=$h($listUrl(['mode'=>$type]))?>"><?=$h($name)?></a>
+        <?php endforeach; ?>
+        <a class="ui-btn ui-btn-light-border ui-btn-icon-setting" href="<?=$h($listUrl(['ozSettings_active_tab'=>'oz_status']))?>" title="Настройки модуля" aria-label="Настройки модуля"></a>
+        <a class="ui-btn ui-btn-light-border" href="<?=$h($listUrl(['view'=>'matrix','page'=>1]))?>">Сопоставить каталоги Seller</a>
+    <?php endif; ?>
+    <?php if ($section): ?>
+        <?php foreach ($sections as $key=>$name): ?>
+            <a class="ui-btn <?=$section === $key ? 'ui-btn-primary' : 'ui-btn-light-border'?>" href="<?=$h($listUrl(['ozSettings_active_tab'=>$key]))?>"><?=$h($name)?></a>
+        <?php endforeach; ?>
+    <?php elseif (!$editing && $view === 'list'): ?>
+        <a class="ui-btn ui-btn-light-border" href="<?=$h($listUrl(['ozSettings_active_tab'=>'oz_agent']))?>">Агент и журнал</a>
+        <a class="ui-btn ui-btn-light-border" href="<?=$h($listUrl(['ozSettings_active_tab'=>'oz_update']))?>">Обновление</a>
+    <?php endif; ?>
+</div>
+<?php
 if ($view === 'matrix') {
+    echo '<div class="ch-oz-settings">';
     require __DIR__.'/accountlist.php';
-} elseif (!$editing) {
-    $tabs = new CAdminTabControl('ozSettings', [
-        ['DIV'=>'oz_list', 'TAB'=>'Кабинеты', 'TITLE'=>'Кабинеты Ozon'],
-        ['DIV'=>'oz_status', 'TAB'=>'Статусы заказов', 'TITLE'=>'Автоматическая смена статуса заказа Битрикса'],
-        ['DIV'=>'oz_agent', 'TAB'=>'Агент и журнал', 'TITLE'=>'Проверка отправлений и журнал событий'],
-        ['DIV'=>'oz_update', 'TAB'=>'Обновление', 'TITLE'=>'Обновление модуля с GitHub'],
-    ], false);
-    $tabs->Begin();
-    $tabs->BeginNextTab();
+    echo '</div>';
+} elseif ($section) {
+    echo '<div class="ch-oz-settings">';
+    if ($section === 'oz_status') {
+        require __DIR__.'/statusmap.php';
+    } elseif ($section === 'oz_update') {
+        require __DIR__.'/update.php';
+    } else {
     ?>
-    <tr><td colspan="2"><?php require __DIR__.'/accountlist.php'; ?></td></tr>
-    <?php $tabs->BeginNextTab(); ?>
-    <tr><td colspan="2"><?php require __DIR__.'/statusmap.php'; ?></td></tr>
-    <?php $tabs->BeginNextTab(); ?>
-    <tr><td colspan="2">
     <strong><?= $installed ? 'Агент зарегистрирован' : 'Агент не зарегистрирован' ?></strong>
     <form method="post" action="<?=$h($listUrl())?>">
         <?=bitrix_sessid_post()?>
@@ -276,17 +287,18 @@ if ($view === 'matrix') {
             Модуль — chestnov.ozondelivery. Тела запросов и ответов не записываются.</p>
         <label><input type="checkbox" name="log_reads" value="Y" <?= Option::get(Audit::MODULE, 'log_reads', 'N') === 'Y' ? 'checked' : '' ?>>
             Записывать также успешные запросы чтения (включая загрузку карты)</label>
-        <p><button class="adm-btn adm-btn-save" type="submit" name="operation" value="maintenance"><?= $installed ? 'Сохранить настройки' : 'Зарегистрировать агент и сохранить' ?></button></p>
+        <p><button class="ui-btn ui-btn-success" type="submit" name="operation" value="maintenance"><?= $installed ? 'Сохранить настройки' : 'Зарегистрировать агент и сохранить' ?></button></p>
     </form>
-    </td></tr>
-    <?php $tabs->BeginNextTab(); ?>
-    <tr><td colspan="2"><?php require __DIR__.'/update.php'; ?></td></tr>
     <?php
-    $tabs->End();
+    }
+    echo '</div>';
+} elseif (!$editing) {
+    require __DIR__.'/accountgrid.php';
 } else {
     $accessStates = $id ? Accounts::accessStates([$id]) : [];
     ?>
-<div class="adm-info-message-wrap"><div class="adm-info-message">
+<div class="ch-oz-settings">
+<div class="ui-alert ui-alert-primary"><div class="ui-alert-message">
 <?php if ($mode === 'seller'): ?>
     <p>В частном приложении Ozon укажите обратный адрес в точности как здесь.</p>
     <p><code><?php try { echo $h(Accounts::callback()); } catch (RuntimeException $e) { echo $h($e->getMessage()); } ?></code></p>
@@ -311,16 +323,16 @@ if ($view === 'matrix') {
                 <label><input type="checkbox" name="extended_fbs" value="Y" autocomplete="off">
                     Запросить расширенный доступ seller-api.posting-fbs при этой авторизации. Он может разрешать изменение отправлений FBS.</label>
             </details>
-            <button type="submit" class="adm-btn" name="operation" value="authorize">Авторизовать в Ozon</button>
+            <button type="submit" class="ui-btn ui-btn-light-border" name="operation" value="authorize">Авторизовать в Ozon</button>
         <?php endif; ?>
         <?php if ($accountState['canRenew']): ?>
-            <button type="submit" class="adm-btn" name="operation" value="refresh">Получить новый токен</button>
+            <button type="submit" class="ui-btn ui-btn-light-border" name="operation" value="refresh">Получить новый токен</button>
         <?php endif; ?>
         <?php if ($accountState['canCheck']): ?>
-            <button type="submit" class="adm-btn" name="operation" value="probe">Проверить подключение</button>
+            <button type="submit" class="ui-btn ui-btn-light-border" name="operation" value="probe">Проверить подключение</button>
         <?php endif; ?>
         <?php if ($mode === 'business'): ?>
-            <button type="submit" class="adm-btn" name="operation" value="sync">Загрузить ещё ПВЗ</button>
+            <button type="submit" class="ui-btn ui-btn-light-border" name="operation" value="sync">Загрузить ещё ПВЗ</button>
             <p><?=$h(BusinessPoints::status($id))?></p>
         <?php endif; ?>
     </form>
@@ -333,48 +345,67 @@ if ($view === 'matrix') {
         <input type="hidden" name="mapping_version" value="<?=$h(Accounts::mappingVersion($record))?>">
     <?php endif; ?>
     <input type="hidden" name="mode" value="<?=$h($mode)?>">
-    <?php
-    $editor = new CAdminTabControl('ozEditor', [
-        ['DIV'=>'oz_credentials', 'TAB'=>'Кабинет', 'TITLE'=>'Параметры подключения'],
-    ], false);
-    $editor->Begin();
-    $editor->BeginNextTab();
-    ?>
-        <tr><td class="adm-detail-content-cell-l" width="40%"><label for="oz-name">Название</label></td><td class="adm-detail-content-cell-r"><input id="oz-name" type="text" name="name" required maxlength="150" size="42" value="<?=$h($record['NAME'] ?? '')?>"></td></tr>
-        <tr><td class="adm-detail-content-cell-l" width="40%"><label for="oz-seller">Seller ID</label></td><td class="adm-detail-content-cell-r"><input id="oz-seller" type="text" name="seller_id" required pattern="[1-9][0-9]{0,19}" <?=$id ? 'readonly' : ''?> value="<?=$h($record['SELLER_ID'] ?? '')?>"></td></tr>
+    <h3>Параметры подключения</h3>
+    <div class="ch-oz-fields">
+        <label for="oz-name">Название</label>
+        <div class="ui-ctl ui-ctl-textbox ui-ctl-w100">
+            <input class="ui-ctl-element" id="oz-name" type="text" name="name" required maxlength="150" value="<?=$h($record['NAME'] ?? '')?>">
+        </div>
+        <label for="oz-seller">Seller ID</label>
+        <div class="ui-ctl ui-ctl-textbox ui-ctl-w100">
+            <input class="ui-ctl-element" id="oz-seller" type="text" name="seller_id" required pattern="[1-9][0-9]{0,19}" <?=$id ? 'readonly' : ''?> value="<?=$h($record['SELLER_ID'] ?? '')?>">
+        </div>
         <?php if ($mode === 'business'): ?>
-            <tr><td class="adm-detail-content-cell-l" width="40%"><label for="oz-method">Метод отгрузки (shipment_method_id)</label></td>
-                <td class="adm-detail-content-cell-r"><input id="oz-method" type="text" name="method_id" required pattern="[1-9][0-9]*" value="<?=$h($record['METHOD_ID'] ?? '')?>"> При смене метода необходимо заново загрузить ПВЗ.</td></tr>
+            <label for="oz-method">Метод отгрузки (shipment_method_id)</label>
+            <div>
+                <div class="ui-ctl ui-ctl-textbox ui-ctl-w100">
+                    <input class="ui-ctl-element" id="oz-method" type="text" name="method_id" required pattern="[1-9][0-9]*" value="<?=$h($record['METHOD_ID'] ?? '')?>">
+                </div>
+                <small>После смены метода заново загрузите ПВЗ.</small>
+            </div>
         <?php endif; ?>
-        <tr><td class="adm-detail-content-cell-l" width="40%"><label for="oz-client">Client ID (UUID)</label></td><td class="adm-detail-content-cell-r"><input id="oz-client" type="text" name="client_id" required maxlength="36" size="42" value="<?=$h($record['CLIENT_ID'] ?? '')?>"></td></tr>
-        <tr><td class="adm-detail-content-cell-l" width="40%"><label for="oz-secret">Client Secret</label></td><td class="adm-detail-content-cell-r"><input id="oz-secret" type="password" name="client_secret" autocomplete="new-password" size="42" <?=$id ? '' : 'required'?>>
-            <?=$id ? 'Оставьте пустым, чтобы сохранить секрет. Ввод нового секрета сбросит токен.' : ''?></td></tr>
-        <?php if ($mode === 'business'): ?>
-            <tr><td colspan="2">Для расчёта заполните в каталоге вес товаров в граммах и габариты в миллиметрах.</td></tr>
-        <?php else: ?>
-        <tr class="heading"><td colspan="2">Артикул Ozon (offer_id) для товаров и торговых предложений</td></tr>
+        <label for="oz-client">Client ID (UUID)</label>
+        <div class="ui-ctl ui-ctl-textbox ui-ctl-w100">
+            <input class="ui-ctl-element" id="oz-client" type="text" name="client_id" required maxlength="36" value="<?=$h($record['CLIENT_ID'] ?? '')?>">
+        </div>
+        <label for="oz-secret">Client Secret</label>
+        <div>
+            <div class="ui-ctl ui-ctl-textbox ui-ctl-w100">
+                <input class="ui-ctl-element" id="oz-secret" type="password" name="client_secret" autocomplete="new-password" <?=$id ? '' : 'required'?>>
+            </div>
+            <?php if ($id): ?><small>Оставьте пустым, чтобы сохранить секрет. Ввод нового секрета сбросит токен.</small><?php endif; ?>
+        </div>
+    </div>
+    <?php if ($mode === 'business'): ?>
+        <p>Для расчёта заполните в каталоге вес товаров в граммах и габариты в миллиметрах.</p>
+    <?php elseif ($catalogs): ?>
+        <h3>Артикул Ozon (offer_id) для товаров и торговых предложений</h3>
+        <div class="ch-oz-fields">
         <?php foreach ($catalogs as $iblock => $catalog): ?>
-            <tr><td class="adm-detail-content-cell-l" width="40%"><label for="oz-map-<?=$iblock?>"><?=$h($catalog['name'])?> [<?=$iblock?>]</label></td>
-                <td class="adm-detail-content-cell-r"><select id="oz-map-<?=$iblock?>" name="mapping[<?=$iblock?>]">
+            <label for="oz-map-<?=$iblock?>"><?=$h($catalog['name'])?> [<?=$iblock?>]</label>
+            <div class="ui-ctl ui-ctl-after-icon ui-ctl-dropdown ui-ctl-w100">
+                <div class="ui-ctl-after ui-ctl-icon-angle"></div>
+                <select class="ui-ctl-element" id="oz-map-<?=$iblock?>" name="mapping[<?=$iblock?>]">
                     <option value="">Не использовать</option>
                     <?php foreach ($catalog['choices'] as $field => $label): ?>
                         <option value="<?=$h($field)?>" <?=($record['MAPPING'][$iblock] ?? null) === $field ? 'selected' : ''?>><?=$h($label)?></option>
                     <?php endforeach; ?>
-                </select></td></tr>
+                </select>
+            </div>
         <?php endforeach; ?>
-        <?php endif; ?>
-    <?php $editor->Buttons(); ?>
-    <input class="adm-btn-save" type="submit" value="Сохранить кабинет">
-    <a class="adm-btn" href="<?=$h($back)?>">Отмена</a>
-    <?php $editor->End(); ?>
+        </div>
+    <?php endif; ?>
+    <button class="ui-btn ui-btn-success" type="submit">Сохранить кабинет</button>
+    <a class="ui-btn ui-btn-light-border" href="<?=$h($back)?>">Отмена</a>
 </form>
 <?php if ($id): ?>
     <form method="post" action="<?=$h($listUrl())?>">
         <?=bitrix_sessid_post()?>
         <input type="hidden" name="account_id" value="<?=$id?>">
         <p><label><input type="checkbox" name="confirm" value="Y" required> Удалить из Битрикса кабинет и сохранённые ключи</label>
-            <button class="adm-btn" name="operation" value="delete" type="submit">Удалить кабинет</button></p>
+            <button class="ui-btn ui-btn-danger" name="operation" value="delete" type="submit">Удалить кабинет</button></p>
     </form>
 <?php endif; ?>
+</div>
 <?php } ?>
 <?php require $_SERVER['DOCUMENT_ROOT'] . '/bitrix/modules/main/include/epilog_admin.php'; ?>

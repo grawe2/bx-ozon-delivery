@@ -12,26 +12,29 @@ $ozonStatuses = StatusMap::statuses();
     <form method="post" action="<?= $h($base) ?>">
         <?= bitrix_sessid_post() ?>
         <input type="hidden" name="operation" value="status_map">
-        <div class="adm-list-table-wrap"><table class="adm-list-table">
-            <thead><tr class="adm-list-table-header">
-                <td class="adm-list-table-cell">Этап Ozon</td><td class="adm-list-table-cell">Только из статуса Битрикса</td><td class="adm-list-table-cell">Перевести в статус</td>
+        <div class="main-grid-container"><table class="main-grid-table">
+            <thead><tr class="main-grid-row main-grid-row-head">
+                <td class="main-grid-cell-head">Этап Ozon</td><td class="main-grid-cell-head">Только из статуса Битрикса</td><td class="main-grid-cell-head">Перевести в статус</td>
             </tr></thead>
             <tbody>
             <?php foreach (StatusMap::PHASES as $phaseKey=>$phaseName): ?>
-                <tr class="adm-list-table-row"><td class="adm-list-table-cell"><?= $h($phaseName) ?></td>
+                <tr class="main-grid-row main-grid-row-body"><td class="main-grid-cell-content"><?= $h($phaseName) ?></td>
                 <?php foreach (['from'=>'Из', 'to'=>'В'] as $side=>$sideLabel): ?>
-                    <td class="adm-list-table-cell">
-                        <select name="status_map[<?= $phaseKey ?>][<?= $side ?>]" aria-label="<?= $h($sideLabel.' · '.$phaseName) ?>">
+                    <td class="main-grid-cell-content">
+                        <div class="ui-ctl ui-ctl-dropdown ui-ctl-after-icon ui-ctl-w100">
+                            <div class="ui-ctl-after ui-ctl-icon-angle"></div>
+                            <select class="ui-ctl-element" name="status_map[<?= $phaseKey ?>][<?= $side ?>]" aria-label="<?= $h($sideLabel.' · '.$phaseName) ?>">
                             <option value="">Не выбрано</option>
                             <?php foreach ($ozonStatuses as $statusId=>$statusName): ?>
                                 <option value="<?= $h($statusId) ?>" <?= ($ozonRules[$phaseKey][$side] ?? '') === (string)$statusId ? 'selected' : '' ?>><?= $h('['.$statusId.'] '.$statusName) ?></option>
                             <?php endforeach; ?>
-                        </select>
+                            </select>
+                        </div>
                     </td>
                 <?php endforeach; ?>
                 </tr>
             <?php endforeach; ?>
             </tbody>
         </table></div>
-        <p><button class="adm-btn-save" type="submit">Сохранить правила</button></p>
+        <p><button class="ui-btn ui-btn-success" type="submit">Сохранить правила</button></p>
     </form>

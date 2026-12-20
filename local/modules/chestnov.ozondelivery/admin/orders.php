@@ -4,6 +4,7 @@ declare(strict_types=1);
 use Bitrix\Main\Context;
 use Bitrix\Main\Loader;
 use Chestnov\OzonDelivery\Api;
+use Chestnov\OzonDelivery\AdminGrid;
 use Chestnov\OzonDelivery\Access;
 use Chestnov\OzonDelivery\Audit;
 use Chestnov\OzonDelivery\Batch;
@@ -47,6 +48,8 @@ if ($popup) {
 $scope = ($popup ? ['popup' => 'Y'] : []) + ($newOrder ? ['new_order'=>'Y'] : ($popup ? ['order_id'=>$orderId] : []));
 $url = static fn(array $params = []): string => '/bitrix/admin/chestnov_ozon_orders.php?'
     . http_build_query(['lang' => LANGUAGE_ID] + $scope + $params);
+$grid = null;
+$gridList = !$popup && !$shipmentId && !$newOrder && class_exists(AdminGrid::class);
 $updated = false;
 $row = null;
 $list = null;
@@ -96,7 +99,7 @@ try {
     }
     if (!$popup && !$shipmentId && !$newOrder && $request->isPost() && $request->getPost('batch_action') !== null) {
         $batch = Batch::handle($request);
-    } elseif ($request->isPost()) {
+    } elseif ($request->isPost() && (!$gridList || $action !== '')) {
         if (!$newOrder && !$editable && $action !== 'label') {
             throw new RuntimeException('Для этой операции нужны права управления отправлениями и изменения заказа.');
         }
@@ -196,7 +199,27 @@ try {
         }
     }
     if (!$shipmentId && !$newOrder) {
-        $list = Shipments::page($orderId, $page);
+        if ($gridList) {
+            $grid = new AdminGrid($orderId ? 'ch_oz_by_order' : 'ch_oz_shipments', [
+                ['id'=>'ORDER_ID', 'name'=>'ID заказа', 'default'=>true],
+                ['id'=>'SHIPMENT_ID', 'name'=>'№ отгрузки', 'default'=>true],
+                ['id'=>'STATE', 'name'=>'Состояние', 'type'=>'list', 'items'=>Orders::STATES, 'default'=>true],
+                ['id'=>'ACCOUNT_ID', 'name'=>'ID кабинета'],
+            ], AdminGrid::columns([
+                'SHIPMENT_ID'=>'№ отгрузки', 'ORDER_ID'=>'ID заказа', 'UPDATED_AT'=>'Изменено',
+                'OZON_NUMBER'=>'№ Ozon', 'STATE'=>'Состояние', 'REMOTE_STATUS'=>'Статус Ozon',
+                'ADDRESS'=>'Адрес доставки', 'ACCOUNT_ID'=>'ID кабинета', 'POINT_ID'=>'Код ПВЗ',
+            ], ['SHIPMENT_ID','ORDER_ID','UPDATED_AT','OZON_NUMBER','STATE','ACCOUNT_ID'], ['ACCOUNT_ID','POINT_ID']),
+                ['SHIPMENT_ID'=>'DESC'], Shipments::PAGE_SIZE);
+            $search = [];
+            foreach (['FIND','STATE','ORDER_ID','SHIPMENT_ID','ACCOUNT_ID'] as $field) {
+                $search[$field] = $grid->value($field);
+            }
+            $page = $grid->page();
+            $list = Shipments::page($orderId, $page, $search, $grid->sort);
+        } else {
+            $list = Shipments::page($orderId, $page);
+        }
         if ($orderId) {
             $candidates = Manage::candidates($orderId);
         }
@@ -222,16 +245,17 @@ if ($row && !$draft && $request->isPost()) {
     }
 }
 if (!$popup) {
-    $APPLICATION->SetTitle($newOrder ? 'Выбор ПВЗ Ozon' : ($row ? 'Ozon Доставка · отгрузка №' . $shipmentId : 'Ozon Доставка · заказы'));
+    if (class_exists(AdminGrid::class)) AdminGrid::load();
+    $APPLICATION->SetTitle($newOrder ? 'Выбор ПВЗ Ozon' : ($row ? 'Ozon Доставка · отгрузка №' . $shipmentId : 'Отправления Ozon'));
     require $_SERVER['DOCUMENT_ROOT'] . '/bitrix/modules/main/include/prolog_admin_after.php';
-    echo '<link rel="stylesheet" href="/local/modules/chestnov.ozondelivery/assets/admin-orders.css">';
+    if (!$gridList) echo '<link rel="stylesheet" href="/local/modules/chestnov.ozondelivery/assets/admin-orders.css">';
     if ($courierOrder && $editable) {
         echo '<script defer src="/local/modules/chestnov.ozondelivery/assets/admin-orders.js"></script>';
     }
 }
 $state = static fn(array $data): string => empty($data['POINT_ID']) ? 'Выберите адрес' : (Orders::STATES[$data['STATE']] ?? 'Требуется проверка');
 ?>
-<div class="ch-oz-orders" data-order-id="<?= $orderId ?>" data-shipment-id="<?= $shipmentId ?>" data-updated="<?= $updated ? 'Y' : 'N' ?>">
+<div class="<?= $grid ? 'ch-oz-shipment-grid' : 'ch-oz-orders' ?>" data-order-id="<?= $orderId ?>" data-shipment-id="<?= $shipmentId ?>" data-updated="<?= $updated ? 'Y' : 'N' ?>">
 <?php if (!$popup && !$newOrder): ?>
     <?php if ($orderId || $shipmentId): ?><a class="adm-btn" href="<?= $esc($url()) ?>">Все отгрузки Ozon</a><?php endif; ?>
     <?php if ($orderId): ?>
@@ -243,10 +267,13 @@ $state = static fn(array $data): string => empty($data['POINT_ID']) ? 'Выбе�
 <?php if ($error): ?><p role="alert" class="adm-info-message adm-info-message-red"><?= $esc($error) ?></p><?php endif; ?>
 <?php if ($message): ?><p role="status" class="adm-info-message adm-info-message-green"><?= $esc($message) ?></p><?php endif; ?>
 <?php if ($list): ?>
-    <?php if ($list['total']): ?><p>Найдено отгрузок — <?= (int)$list['total'] ?></p><?php endif; ?>
+    <?php if (!$grid && $list['total']): ?><p>Найдено отгрузок — <?= (int)$list['total'] ?></p><?php endif; ?>
     <?php foreach ($candidates as $candidate): ?>
         <p><a href="<?= $esc($url(['order_id'=>$orderId, 'shipment_id'=>$candidate])) ?>">Отгрузка №<?= $candidate ?> · указать адрес Ozon</a></p>
     <?php endforeach; ?>
+    <?php if ($grid): ?>
+        <?php require __DIR__.'/ordergrid.php'; ?>
+    <?php else: ?>
     <?php if (!$popup): ?>
     <form class="adm-toolbar-panel" method="get" action="/bitrix/admin/chestnov_ozon_orders.php">
         <input type="hidden" name="lang" value="<?= $esc(LANGUAGE_ID) ?>">
@@ -271,6 +298,7 @@ $state = static fn(array $data): string => empty($data['POINT_ID']) ? 'Выбе�
     <?php if ($list['page'] > 1): ?><a href="<?= $esc($url(['order_id' => $orderId, 'page' => $list['page'] - 1])) ?>">← Назад</a><?php endif; ?>
     Страница <?= $list['page'] ?><?= $list['total'] === null ? '' : ' из ' . $list['pages'] ?>
     <?php if ($list['page'] < $list['pages']): ?><a href="<?= $esc($url(['order_id' => $orderId, 'page' => $list['page'] + 1])) ?>">Вперёд →</a><?php endif; ?>
+    <?php endif; ?>
     <?php endif; ?>
 <?php elseif ($row || $newOrder):
     $business = ($row['MODE'] ?? '') === 'business';

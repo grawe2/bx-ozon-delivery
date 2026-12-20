@@ -163,10 +163,14 @@ namespace {
     $direction = 'ASC';
     $page = $catalogPage = $catalogPages = 1;
     $matrixCatalogs = $catalogs;
+    define('OZON_GRID_TEST', true);
+    require __DIR__.'/gridfixture.php';
+    \Bitrix\Main\Grid\Options::$sort = ['sort'=>['ID'=>'ASC']];
     foreach (['list'=>'Seller &lt;1&gt;', 'matrix'=>'name="mapping[2][1]"'] as $view=>$needle) {
         Fixture::$adminList = $view === 'list';
         ob_start();
-        require __DIR__.'/../admin/accountlist.php';
+        if ($view === 'list') require __DIR__.'/../admin/accountgrid.php';
+        else require __DIR__.'/../admin/accountlist.php';
         $html = ob_get_clean();
         check(str_contains($html, $needle) && !str_contains($html, '<Products>') && !str_contains($html, 'Seller <'),
             'template '. $view);

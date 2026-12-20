@@ -322,7 +322,9 @@ namespace Chestnov\OzonDelivery {
     $page = 1;
     $modes = ['business'=>'Business','seller'=>'Seller'];
     ob_start();
-    require __DIR__.'/../admin/accountlist.php';
+    define('OZON_GRID_TEST', true);
+    require __DIR__.'/gridfixture.php';
+    require __DIR__.'/../admin/accountgrid.php';
     $html = ob_get_clean();
     check(substr_count($html, 'name="sessid"') === 2 && substr_count($html, 'value="probe"') === 1
         && substr_count($html, 'value="refresh"') === 1 && str_contains($html, 'Срок истёк')
