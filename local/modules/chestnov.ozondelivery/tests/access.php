@@ -11,7 +11,15 @@ namespace Bitrix\Main {
     final class Loader
     {
         public static bool $loaded = true;
-        public static function includeModule(string $id): bool { return self::$loaded && $id === 'sale'; }
+        public static function includeModule(string $id): bool { return self::$loaded && in_array($id, ['sale', 'chestnov.ozondelivery'], true); }
+    }
+}
+
+namespace Bitrix\Main\Page {
+    final class Asset
+    {
+        public static function getInstance(): self { return new self(); }
+        public function addCss(string $path): void { check(is_file(dirname(__DIR__, 4).$path), 'menu CSS'); }
     }
 }
 
@@ -143,5 +151,25 @@ namespace {
     $USER->admin = true;
     check(Access::canUse() && Access::canEdit(2) && Access::canCreate('s2'), 'administrators');
     check(!Access::canEdit(0) && !Access::canView(-1), 'invalid IDs');
+    define('B_PROLOG_INCLUDED', true);
+    define('LANGUAGE_ID', 'ru');
+    function AddEventHandler($module, $event, $handler): void
+    {
+        global $sections;
+        check($module === 'main' && $event === 'OnBuildGlobalMenu', 'global menu event');
+        $handler($sections);
+    }
+    $sections = [];
+    $menu = static fn() => require __DIR__.'/../admin/menu.php';
+    \Bitrix\Main\Loader::$loaded = true;
+    $USER->admin = false;
+    check($menu() === false && !$sections, 'hidden without access');
+    CMain::$sale = 'U';
+    CMain::$ozon = 'R';
+    $staff = $menu();
+    check(count($staff) === 1 && $staff[0]['text'] === 'Отправления'
+        && isset($sections[$staff[0]['parent_menu']]), 'employee shortcut');
+    $USER->admin = true;
+    check(array_column($menu(), 'text') === ['Отправления','Подключения'] && count($sections) === 1, 'admin shortcut');
     echo "OK access: module rights, employee, site, order, status and creation grants\n";
 }

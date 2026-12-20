@@ -233,41 +233,45 @@ $state = static fn(array $data): string => empty($data['POINT_ID']) ? 'Выбе�
 ?>
 <div class="ch-oz-orders" data-order-id="<?= $orderId ?>" data-shipment-id="<?= $shipmentId ?>" data-updated="<?= $updated ? 'Y' : 'N' ?>">
 <?php if (!$popup && !$newOrder): ?>
-    <a href="<?= $esc($url()) ?>">Все отгрузки Ozon</a>
+    <?php if ($orderId || $shipmentId): ?><a class="adm-btn" href="<?= $esc($url()) ?>">Все отгрузки Ozon</a><?php endif; ?>
     <?php if ($orderId): ?>
-        · <a href="/bitrix/admin/sale_order_view.php?ID=<?= $orderId ?>&amp;lang=<?= $esc(LANGUAGE_ID) ?>">Заказ №<?= $orderId ?> в Битриксе</a>
+        <a class="adm-btn" href="/bitrix/admin/sale_order_view.php?ID=<?= $orderId ?>&amp;lang=<?= $esc(LANGUAGE_ID) ?>">Заказ №<?= $orderId ?> в Битриксе</a>
     <?php endif; ?>
 <?php elseif ($shipmentId): ?>
     <a href="<?= $esc($url()) ?>">← Отгрузки заказа №<?= $orderId ?></a>
 <?php endif; ?>
-<?php if ($error): ?><p role="alert" class="ch-oz-warning"><?= $esc($error) ?></p><?php endif; ?>
-<?php if ($message): ?><p role="status" class="ch-oz-success"><?= $esc($message) ?></p><?php endif; ?>
+<?php if ($error): ?><p role="alert" class="adm-info-message adm-info-message-red"><?= $esc($error) ?></p><?php endif; ?>
+<?php if ($message): ?><p role="status" class="adm-info-message adm-info-message-green"><?= $esc($message) ?></p><?php endif; ?>
 <?php if ($list): ?>
-    <?php if ($list['total'] !== null): ?><p>Найдено отгрузок — <?= (int)$list['total'] ?></p><?php endif; ?>
+    <?php if ($list['total']): ?><p>Найдено отгрузок — <?= (int)$list['total'] ?></p><?php endif; ?>
     <?php foreach ($candidates as $candidate): ?>
         <p><a href="<?= $esc($url(['order_id'=>$orderId, 'shipment_id'=>$candidate])) ?>">Отгрузка №<?= $candidate ?> · указать адрес Ozon</a></p>
     <?php endforeach; ?>
     <?php if (!$popup): ?>
-    <form method="get" action="/bitrix/admin/chestnov_ozon_orders.php">
+    <form class="adm-toolbar-panel" method="get" action="/bitrix/admin/chestnov_ozon_orders.php">
         <input type="hidden" name="lang" value="<?= $esc(LANGUAGE_ID) ?>">
         <label>ID заказа Битрикса <input type="number" min="1" name="order_id" value="<?= $orderId ?: '' ?>"></label>
         <button type="submit" class="adm-btn">Найти</button>
     </form>
     <?php if ($list['rows']) require __DIR__ . '/batch.php'; ?>
     <?php endif; ?>
-    <div class="ch-oz-table"><table><thead><tr><th>Заказ</th><th>Отгрузка</th><th>Адрес доставки</th><th>Номер Ozon</th><th>Состояние</th></tr></thead>
+    <?php if (!$list['rows']): ?>
+    <p class="adm-info-message">Отгрузки Ozon не найдены.</p>
+    <?php else: ?>
+    <div class="adm-list-table-wrap ch-oz-table"><table class="adm-list-table"><thead><tr class="adm-list-table-header"><td class="adm-list-table-cell">Заказ</td><td class="adm-list-table-cell">Отгрузка</td><td class="adm-list-table-cell">Адрес доставки</td><td class="adm-list-table-cell">Номер Ozon</td><td class="adm-list-table-cell">Состояние</td></tr></thead>
     <tbody>
     <?php foreach ($list['rows'] as $entry): ?>
-        <tr><td><?php if (!$popup): ?><input type="checkbox" form="ch-oz-batch" name="batch_selection[<?= (int)$entry['SHIPMENT_ID'] ?>]" value="<?= (int)$entry['REVISION'] ?>" aria-label="Выбрать отгрузку №<?= (int)$entry['SHIPMENT_ID'] ?>"><?php endif; ?> №<?= (int)$entry['ORDER_ID'] ?></td>
-            <td><a href="<?= $esc($url(['shipment_id' => (int)$entry['SHIPMENT_ID']])) ?>">№<?= (int)$entry['SHIPMENT_ID'] ?> · Открыть</a></td>
-            <td><?= $esc($entry['ADDRESS'] ?: $entry['POINT_ID']) ?></td>
-            <td><?= $esc($entry['OZON_NUMBER'] ?: '—') ?></td><td><?= $esc($state($entry)) ?>
+        <tr class="adm-list-table-row"><td class="adm-list-table-cell"><?php if (!$popup): ?><input type="checkbox" form="ch-oz-batch" name="batch_selection[<?= (int)$entry['SHIPMENT_ID'] ?>]" value="<?= (int)$entry['REVISION'] ?>" aria-label="Выбрать отгрузку №<?= (int)$entry['SHIPMENT_ID'] ?>"><?php endif; ?> №<?= (int)$entry['ORDER_ID'] ?></td>
+            <td class="adm-list-table-cell"><a href="<?= $esc($url(['shipment_id' => (int)$entry['SHIPMENT_ID']])) ?>">№<?= (int)$entry['SHIPMENT_ID'] ?> · Открыть</a></td>
+            <td class="adm-list-table-cell"><?= $esc($entry['ADDRESS'] ?: $entry['POINT_ID']) ?></td>
+            <td class="adm-list-table-cell"><?= $esc($entry['OZON_NUMBER'] ?: '—') ?></td><td class="adm-list-table-cell"><?= $esc($state($entry)) ?>
                 <?php if (!empty($entry['REMOTE_STATUS'])): ?><br><?= $esc(Orders::statusTitle($entry['REMOTE_STATUS'])) ?><?php endif; ?></td></tr>
     <?php endforeach; ?>
     </tbody></table></div>
     <?php if ($list['page'] > 1): ?><a href="<?= $esc($url(['order_id' => $orderId, 'page' => $list['page'] - 1])) ?>">← Назад</a><?php endif; ?>
     Страница <?= $list['page'] ?><?= $list['total'] === null ? '' : ' из ' . $list['pages'] ?>
     <?php if ($list['page'] < $list['pages']): ?><a href="<?= $esc($url(['order_id' => $orderId, 'page' => $list['page'] + 1])) ?>">Вперёд →</a><?php endif; ?>
+    <?php endif; ?>
 <?php elseif ($row || $newOrder):
     $business = ($row['MODE'] ?? '') === 'business';
     $tracking = Tracking::data($row ?? []);
@@ -292,7 +296,7 @@ $state = static fn(array $data): string => empty($data['POINT_ID']) ? 'Выбе�
     };
 ?>
     <?php if (!$newOrder): ?>
-    <div class="ch-oz-card">
+    <div class="adm-detail-content ch-oz-card">
         <div class="ch-oz-card-title"><strong>Отгрузка №<?= $shipmentId ?></strong>
             <span class="ch-oz-state"><?= $esc($state($row)) ?></span>
         </div>
@@ -321,10 +325,10 @@ $state = static fn(array $data): string => empty($data['POINT_ID']) ? 'Выбе�
         $buyer = $preview['recipient']; ?>
         <h3>Проверьте получателя и состав отгрузки</h3>
         <p><?= $esc($buyer['last_name'] . ' ' . $buyer['first_name']) ?> · <?= $esc($buyer['phone']) ?> <?= $esc($buyer['email'] ?? '') ?></p>
-        <table><thead><tr><th><?= $preview['parcel'] ? 'Товар' : 'Артикул Ozon' ?></th><th>Кол-во</th><th>Цена за единицу</th></tr></thead><tbody>
+        <table class="adm-list-table"><thead><tr class="adm-list-table-header"><td class="adm-list-table-cell"><?= $preview['parcel'] ? 'Товар' : 'Артикул Ozon' ?></td><td class="adm-list-table-cell">Кол-во</td><td class="adm-list-table-cell">Цена за единицу</td></tr></thead><tbody>
         <?php foreach ($preview['items'] as $item): ?>
-            <tr><td><?= $esc($item['description'] ?? $item['offer_id']) ?></td><td><?= (int)$item['quantity'] ?></td>
-                <td><?= number_format((float)$item['price']['units'] + (int)$item['price']['nanos'] / 1e9, 2, ',', ' ') ?> ₽</td></tr>
+            <tr class="adm-list-table-row"><td class="adm-list-table-cell"><?= $esc($item['description'] ?? $item['offer_id']) ?></td><td class="adm-list-table-cell"><?= (int)$item['quantity'] ?></td>
+                <td class="adm-list-table-cell"><?= number_format((float)$item['price']['units'] + (int)$item['price']['nanos'] / 1e9, 2, ',', ' ') ?> ₽</td></tr>
         <?php endforeach; ?></tbody></table>
         <p>Стоимость доставки в заказе · <?= number_format($preview['price'], 2, ',', ' ') ?> ₽</p>
         <?php if ($parcel = $preview['parcel']):
@@ -335,7 +339,7 @@ $state = static fn(array $data): string => empty($data['POINT_ID']) ? 'Выбе�
                 $value = $amount['amount'] ?? ((float)($amount['units'] ?? 0) + (int)($amount['nanos'] ?? 0) / 1e9);
                 return $esc($value . ' ' . ($amount['currency_code'] ?? 'RUB'));
             }; ?>
-            <div class="ch-oz-card">
+            <div class="adm-detail-content ch-oz-card">
                 <strong>Проверьте размеры с учётом упаковки</strong>
                 <?php foreach ($parcel['boxes'] as $part): $box = $part['dimensions']; ?>
                 <p><b>Посылка №<?= (int)$part['request_id'] ?></b> · <?= $esc($part['description']) ?></p>
@@ -374,7 +378,7 @@ $state = static fn(array $data): string => empty($data['POINT_ID']) ? 'Выбе�
         <?php if ($business): ?>
             <label>Номера всех посылок через запятую <input name="posting" required maxlength="10200" autocomplete="off"></label>
         <?php else: ?>
-            <p class="ch-oz-warning">Сверьте номер, получателя, товары и адрес доставки в Seller вручную. Модуль не может проверить принадлежность номера автоматически.</p>
+            <p class="adm-info-message adm-info-message-red">Сверьте номер, получателя, товары и адрес доставки в Seller вручную. Модуль не может проверить принадлежность номера автоматически.</p>
         <?php endif;
         $finish('Привязать заказ', 'Сверил данные заказа Ozon с отгрузкой №' . $shipmentId . ' и подтверждаю привязку.');
     else:
@@ -396,7 +400,7 @@ $state = static fn(array $data): string => empty($data['POINT_ID']) ? 'Выбе�
         }
     endif; ?>
     <?php if ($preview || is_array($reasons) || $showApproval): ?>
-        <a class="ch-oz-back" href="<?= $esc($url(['shipment_id' => $shipmentId, 'order_id'=>$orderId])) ?>">Вернуться без изменений</a>
+        <a class="adm-btn ch-oz-back" href="<?= $esc($url(['shipment_id' => $shipmentId, 'order_id'=>$orderId])) ?>">Вернуться без изменений</a>
     <?php endif; ?>
     <?php if (!empty($row['OZON_NUMBER'])): ?>
         <p class="ch-oz-footnote">После подтверждения отмены в Ozon модуль может обновить статус по правилам магазина. Отмену заказа Битрикса и возврат средств оформляйте отдельно.</p>

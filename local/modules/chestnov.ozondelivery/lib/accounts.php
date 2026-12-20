@@ -118,7 +118,7 @@ final class Accounts
         return ($days ? $days.' дн. ' : '') . ($days || $hours ? $hours.' ч. ' : '') . $minutes.' мин.';
     }
 
-    /** List fields only. Neither rendering nor importing catalog mappings needs OAuth data. */
+    /** List fields only. Catalog mappings do not need OAuth data. */
     public static function page(string $query, string $sort, string $direction, int $page, bool $sellers = false): array
     {
         $sort = in_array($sort, ['ID', 'NAME', 'SELLER_ID', 'MODE', 'EXPIRES_AT'], true) ? $sort : 'NAME';
@@ -141,22 +141,6 @@ final class Accounts
             $accounts[(int)$row['ID']] = self::metadata($row);
         }
         return compact('accounts','page','pages','total','sort','direction','query');
-    }
-
-    public static function sellers(array $sellerIds): array
-    {
-        if (!$sellerIds) {
-            return [];
-        }
-        $rows = AccountTable::getList([
-            'select'=>['ID','NAME','SELLER_ID','MODE','MAPPING'],
-            'filter'=>['=MODE'=>'seller','@SELLER_ID'=>$sellerIds],
-        ]);
-        $result = [];
-        while ($row = $rows->fetch()) {
-            $result[$row['SELLER_ID']] = self::metadata($row);
-        }
-        return $result;
     }
 
     public static function mappingVersion(array $account): string
@@ -193,16 +177,15 @@ final class Accounts
                 }
             }
         }
-        return self::applyMappings($changes, false);
+        return self::applyMappings($changes);
     }
 
-    /** Commit per account. A retry of an interrupted import skips all previous additions. */
-    public static function applyMappings(array $changes, bool $addOnly): int
+    private static function applyMappings(array $changes): int
     {
         $count = 0;
         try {
             foreach ($changes as $id => $change) {
-                $count += self::patchMapping($id, $change['version'], $change['fields'], $addOnly);
+                $count += self::patchMapping($id, $change['version'], $change['fields']);
             }
         } catch (\Throwable $e) {
             throw new RuntimeException('Изменено привязок до остановки — ' . $count
@@ -212,9 +195,9 @@ final class Accounts
     }
 
     /** Only the selected catalog fields can change. Serialize with account edits and token refresh. */
-    private static function patchMapping(int $id, string $version, array $fields, bool $addOnly): int
+    private static function patchMapping(int $id, string $version, array $fields): int
     {
-        return self::locked($id, static function () use ($id, $version, $fields, $addOnly) {
+        return self::locked($id, static function () use ($id, $version, $fields) {
             $row = AccountTable::getList([
                 'select'=>['ID','SELLER_ID','MAPPING'], 'filter'=>['=ID'=>$id, '=MODE'=>'seller'],
             ])->fetch();
@@ -227,9 +210,6 @@ final class Accounts
                 if (!is_int($block) || $block < 1 || ($field !== null && !in_array($field, ['ID','CODE','XML_ID'], true)
                     && (!is_int($field) || $field < 1))) {
                     throw new RuntimeException('Недопустимый источник артикула.');
-                }
-                if ($addOnly && ($field === null || array_key_exists($block, $mapping))) {
-                    throw new RuntimeException('Перенос может только добавлять новые привязки.');
                 }
                 if (($mapping[$block] ?? null) === $field) {
                     continue;

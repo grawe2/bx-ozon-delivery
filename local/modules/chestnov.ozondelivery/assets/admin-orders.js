@@ -95,12 +95,12 @@
 
     function show(trigger, url) {
         if (document.querySelector('dialog.ch-oz-dialog')) return;
-        const dialog = el('dialog', 'ch-oz-dialog');
-        const header = el('header', 'ch-oz-header');
-        const title = el('h2', '', creating ? 'Выбрать ПВЗ Ozon' : 'Ozon Доставка');
+        const dialog = el('dialog', 'ch-oz-dialog adm-detail-content');
+        const header = el('header', 'ch-oz-header adm-detail-title');
+        const title = el('strong', '', creating ? 'Выбрать ПВЗ Ozon' : 'Ozon Доставка');
         title.id = 'ch-oz-dialog-title';
         dialog.setAttribute('aria-labelledby', title.id);
-        const close = el('button', 'ch-oz-close', '×');
+        const close = el('button', 'ch-oz-close adm-btn', '×');
         close.type = 'button';
         close.setAttribute('aria-label', 'Закрыть');
         close.autofocus = true;
@@ -109,16 +109,16 @@
         header.append(heading, close);
         const content = el('div', 'ch-oz-content');
         content.tabIndex = -1;
-        const notice = el('p', 'ch-oz-notice');
+        const notice = el('p', 'ch-oz-notice adm-info-message');
         notice.setAttribute('role', 'status');
         notice.hidden = true;
         const full = el('a', 'ch-oz-full', 'Открыть в отдельной вкладке ↗');
         full.target = '_blank';
         full.rel = 'noopener noreferrer';
-        const footer = el('footer', 'ch-oz-footer');
+        const footer = el('footer', 'ch-oz-footer adm-detail-content-btns');
         footer.append(full);
         dialog.append(header);
-        if (edit && !creating) dialog.append(el('p', 'ch-oz-edit-note', 'В Ozon передаются сохранённые данные заказа. Если вы внесли правки, сначала сохраните их в Битриксе.'));
+        if (edit && !creating) dialog.append(el('p', 'ch-oz-edit-note adm-info-message', 'В Ozon передаются сохранённые данные заказа. Если вы внесли правки, сначала сохраните их в Битриксе.'));
         dialog.append(notice, content);
         if (!creating) dialog.append(footer);
         document.body.append(dialog);
@@ -147,7 +147,7 @@
         }, {once: true});
 
         function errorView(target, uncertain) {
-            const error = el('p', 'ch-oz-warning', uncertain
+            const error = el('p', 'adm-info-message adm-info-message-red', uncertain
                 ? 'Нет подтверждения операции. Проверьте состояние отгрузки и кабинет Ozon перед повтором.'
                 : 'Не удалось открыть отгрузки. Проверьте подключение и вход в Битрикс.');
             error.setAttribute('role', 'alert');

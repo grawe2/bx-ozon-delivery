@@ -18,7 +18,7 @@ if (!$newOrder && !empty($courierOrder)) {
     <?php if ($newOrder && !$services): ?>
         <p>Служб доставки Ozon в пункты выдачи нет.</p>
     <?php elseif ($choice): ?>
-        <div class="ch-oz-card">
+        <div class="adm-detail-content ch-oz-card">
             <strong><?= $esc($choice['name']) ?> · №<?= $esc($choice['id']) ?></strong>
             <p><?= $esc($choice['address']) ?></p>
             <p><?= $esc($choice['hours'] ?? '') ?> <?= $esc($choice['eta']) ?></p>
@@ -54,7 +54,7 @@ if (!$newOrder && !empty($courierOrder)) {
         <?php elseif ($found): ?>
             <?php if (!$pointId): ?><p>До 50 пунктов рядом с центром города. Для поиска за пределами списка укажите номер ПВЗ.</p><?php endif; ?>
             <?php foreach ($found as $place): ?>
-                <div class="ch-oz-card">
+                <div class="adm-detail-content ch-oz-card">
                     <strong><?= $esc($place['name']) ?> · №<?= $esc($place['id']) ?></strong>
                     <p><?= $esc($place['address']) ?></p>
                     <small><?= $esc($place['hours'] ?? '') ?> <?= $esc($place['description'] ?? '') ?></small>

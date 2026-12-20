@@ -12,8 +12,7 @@ try {
     $ozonVersion = 'версия не определена';
 }
 ?>
-<details id="ch-oz-update" <?= $releasePlan ? 'open' : '' ?>>
-    <summary>Обновление с GitHub · <?= $h($ozonVersion) ?></summary>
+<p>Установленная версия — <strong><?= $h($ozonVersion) ?></strong></p>
     <p>Проверка по запросу администратора. Источник —
         <a href="https://github.com/grawe2/bx-ozon-delivery/tree/ozon-delivery" target="_blank" rel="noopener noreferrer">grawe2/bx-ozon-delivery · ozon-delivery</a>.
         Данные заказов и кабинетов не передаются.</p>
@@ -55,4 +54,3 @@ try {
             <p>Для установки настройте доступный для записи каталог вне корня сайта на том же диске. Укажите его абсолютный путь в <code>CHESTNOV_OZON_UPDATE_DIR</code> или <code>chestnov_ozondelivery.update_dir</code> и повторите проверку.</p>
         <?php endif; ?>
     <?php endif; ?>
-</details>

@@ -12,10 +12,10 @@ if (!isset($list, $esc, $url, $orderId, $page) || !Access::canUse()) {
 $batchUrl = $url(['order_id' => $orderId, 'page' => $page]);
 ?>
 <?php if (!empty($batch['error'])): ?>
-    <p role="alert" class="ch-oz-warning"><?= $esc($batch['error']) ?></p>
+    <p role="alert" class="adm-info-message adm-info-message-red"><?= $esc($batch['error']) ?></p>
 <?php endif; ?>
 <?php foreach ($batch['results'] ?? [] as $batchId => $result): ?>
-    <p role="status" class="<?= $result['ok'] ? 'ch-oz-success' : 'ch-oz-warning' ?>">
+    <p role="status" class="<?= $result['ok'] ? 'adm-info-message adm-info-message-green' : 'adm-info-message adm-info-message-red' ?>">
         Отгрузка №<?= (int)$batchId ?> · <?= $esc($result['text']) ?>
     </p>
 <?php endforeach; ?>

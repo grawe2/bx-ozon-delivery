@@ -15,11 +15,10 @@ if (!$matrix) {
     $accessStates = Accounts::accessStates(array_merge(array_keys($accounts), [$id ?? 0]));
 }
 ?>
-<h2><?= $matrix ? 'Артикулы Ozon Seller по каталогам' : 'Подключения Ozon' ?></h2>
-<form method="get" action="<?=$h(strtok($base, '?'))?>">
+<form class="adm-toolbar-panel" method="get" action="<?=$h(strtok($base, '?'))?>">
     <input type="hidden" name="lang" value="ru">
     <input type="hidden" name="view" value="<?=$h($view)?>">
-    <label>Поиск <input type="search" name="q" value="<?=$h($query)?>" maxlength="100" placeholder="Название или Seller ID"></label>
+    <label>Поиск <input type="text" name="q" value="<?=$h($query)?>" maxlength="100" placeholder="Название или Seller ID"></label>
     <label>Сортировка <select name="sort">
         <?php foreach ($titles as $column => $title): ?>
             <option value="<?=$h($column)?>" <?=$sort === $column ? 'selected' : ''?>><?=$h($title)?></option>
@@ -32,17 +31,15 @@ if (!$matrix) {
     <button class="adm-btn" type="submit">Показать</button>
     <a href="<?=$h($base)?>&amp;view=<?=$h($view)?>">Сбросить</a>
 </form>
+<?php if ($total): ?>
 <p>Найдено кабинетов — <?=$total?>. Страница <?=$page?> из <?=$pages?>.
     <?php if ($page > 1): ?><a href="<?=$h($listUrl(['page'=>$page-1]))?>">← Назад</a><?php endif; ?>
     <?php if ($page < $pages): ?><a href="<?=$h($listUrl(['page'=>$page+1]))?>">Далее →</a><?php endif; ?>
 </p>
+<?php endif; ?>
 <?php if (!$accounts): ?>
-    <p><?= $query !== '' ? 'Проверьте название или Seller ID.' : ($matrix ? 'Сначала добавьте кабинет Seller.' : 'Добавьте первый кабинет.') ?></p>
+    <p class="adm-info-message"><?= $query !== '' ? 'Проверьте название или Seller ID.' : ($matrix ? 'Сначала добавьте кабинет Seller.' : 'Нажмите «Добавить кабинет» и выберите тип подключения.') ?></p>
 <?php elseif (!$matrix): ?>
-<p>Срок показан по времени пользователя Битрикса на момент открытия страницы.
-    Наличие refresh-токена не гарантирует, что Ozon примет его.</p>
-<p>«Проверить подключение» проверяет чтение списков FBO и FBS у Seller или справочника ПВЗ у бизнеса.
-    Токен не обновляется. Права на создание заказов и другие операции проверка не подтверждает.</p>
 <div class="adm-list-table-wrap" style="overflow:auto">
     <table class="adm-list-table">
         <thead><tr class="adm-list-table-header">
@@ -53,7 +50,7 @@ if (!$matrix) {
         <tbody>
         <?php foreach ($accounts as $account):
             $state = $accessStates[$account['ID']] ?? null;
-            $editUrl = $listUrl(['edit'=>$account['ID']]).'#oz-account';
+            $editUrl = $listUrl(['edit'=>$account['ID']]);
         ?>
             <tr class="adm-list-table-row">
                 <td class="adm-list-table-cell">#<?=$account['ID']?>
@@ -65,7 +62,7 @@ if (!$matrix) {
                     <td class="adm-list-table-cell" colspan="4">Кабинет изменился. Обновите список.</td>
                 <?php else: ?>
                 <td class="adm-list-table-cell">
-                    <strong style="color:<?=$state['canCheck'] ? '#226833' : '#9a4112'?>"><?=$h($state['status'])?></strong>
+                    <strong><?=$h($state['status'])?></strong>
                     <?php if ($state['expires']): ?><br><?=$h($state['expires'])?><?php endif; ?>
                     <?php if ($state['remaining']): ?><br>Осталось <?=$h($state['remaining'])?><?php endif; ?>
                 </td>

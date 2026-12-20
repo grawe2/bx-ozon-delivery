@@ -36,7 +36,7 @@ if (!$destination && ($scalar('locate_house') === 'Y' || $scalar('point_id') !==
 <details class="ch-oz-picker" data-ozon-courier <?= empty($row['POINT_ID']) || $choice || $located || $error ? 'open' : '' ?>>
     <summary><?= empty($row['POINT_ID']) ? 'Задать адрес курьера Ozon' : 'Изменить адрес курьера Ozon' ?></summary>
     <?php if ($choice): ?>
-        <div class="ch-oz-card">
+        <div class="adm-detail-content ch-oz-card">
             <strong><?= $esc($choice['address']) ?></strong>
             <p>Широта <?= $esc($values['latitude']) ?> · долгота <?= $esc($values['longitude']) ?></p>
             <?php if ($choice['eta']): ?><p>Срок доставки <?= $esc($choice['eta']) ?></p><?php endif; ?>
@@ -59,7 +59,7 @@ if (!$destination && ($scalar('locate_house') === 'Y' || $scalar('point_id') !==
         <?php endif; ?>
         <?php foreach ($fields as $key=>[$title, $length]): ?>
             <?php if ($key === 'latitude' && $located): ?>
-                <p class="ch-oz-success" role="status" data-geocode-result>
+                <p class="adm-info-message adm-info-message-green" role="status" data-geocode-result>
                     Яндекс нашёл дом <strong><?= $esc($located['formatted']) ?></strong>.
                     Сверьте адрес с заказом. Координаты пока не сохранены.
                 </p>
