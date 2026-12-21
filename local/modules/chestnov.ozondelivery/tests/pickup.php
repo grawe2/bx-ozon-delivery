@@ -185,10 +185,11 @@ namespace Bitrix\Catalog {
 namespace Bitrix\Iblock {
     final class ElementTable
     {
+        public static bool $missingOffer = false;
         public static function getList(array $query): \PickupRows
         {
             return new \PickupRows(array_map(static fn($id) => [
-                'ID' => $id, 'IBLOCK_ID' => 51, 'XML_ID' => 'sku-' . $id,
+                'ID' => $id, 'IBLOCK_ID' => 51, 'XML_ID' => self::$missingOffer ? '' : 'sku-' . $id,
             ], $query['filter']['@ID']));
         }
     }
@@ -384,6 +385,13 @@ namespace Chestnov\OzonDelivery {
     same(str_contains($village, 'data-city="Россия, Свердловская область, Село &quot;Новое&quot;"'), true);
     same(str_contains($village, 'data-lat=""'), true);
     $order->props['LOCATION']->value = 'EKB';
+    \Bitrix\Iblock\ElementTable::$missingOffer = true;
+    same(count($handler->calculate($shipment)->errors), 1);
+    $failed = ['JS_DATA'=>['DELIVERY'=>[123=>['ID'=>123],321=>['ID'=>321]]]];
+    $params = [];
+    Checkout::onJsData($failed, $params);
+    same(array_keys($failed['JS_DATA']['DELIVERY']), [321]);
+    \Bitrix\Iblock\ElementTable::$missingOffer = false;
     $calc = $handler->calculate($shipment);
     same($calc->errors, []);
     same($calc->price, 125.45);

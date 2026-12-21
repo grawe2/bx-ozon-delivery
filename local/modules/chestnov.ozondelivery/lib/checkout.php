@@ -47,6 +47,11 @@ final class Checkout
         }
         foreach ($result['JS_DATA']['DELIVERY'] as $key => &$service) {
             $id = (int)($service['ID'] ?? $key);
+            // Some templates keep failed services selectable even without a pickup widget.
+            if ((self::$markers[$id] ?? null) === false) {
+                unset($result['JS_DATA']['DELIVERY'][$key]);
+                continue;
+            }
             if (!isset(self::$markers[$id])) {
                 continue;
             }
@@ -165,6 +170,8 @@ final class Checkout
     /** Only the shipment calculated by Bitrix supplies prices, SKUs and quantities. */
     public static function capture(Shipment $shipment, int $delivery, int $account, string $key, bool $dynamic = false, bool $courier = false): string
     {
+        // A later successful calculation for this basket replaces the failure marker.
+        self::$markers[$delivery] = false;
         $order = $shipment->getCollection()->getOrder();
         $site = (string)$order->getSiteId();
         $props = self::properties($order);
