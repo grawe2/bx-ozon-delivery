@@ -932,9 +932,25 @@
         if (state.cfg.kind === 'courier') node.prepend(element('strong', 'title', 'Курьер Ozon'));
     }
 
+    // У Аспро список и карточка доставки могут одновременно показывать одно описание.
+    const observed = new Set();
+    const layout = typeof ResizeObserver === 'function' ? new ResizeObserver(queue) : null;
+    function showOneDescription(nodes, parents) {
+        let visible = false;
+        for (const node of nodes) {
+            const parent = node.parentElement;
+            if (!parent.matches('.bx-soa-pp-list-description, .bx-soa-pp-company-description')) continue;
+            parents.add(parent);
+            if (!parent.getClientRects().length || getComputedStyle(parent).visibility === 'hidden') continue;
+            node.hidden = visible;
+            visible = true;
+        }
+    }
+
     // Битрикс и Аспро заменяют блоки формы при пересчёте и могут выводить два описания.
     function scan() {
         const groups = new Map();
+        const parents = new Set();
         for (const node of document.querySelectorAll(marker)) {
             const form = node.closest('form') || document.querySelector('#bx-soa-order-form,form[name="ORDER_FORM"]');
             if (!form) continue;
@@ -979,8 +995,19 @@
                 }).catch(() => { /* При недоступной сессии доступен новый выбор. */ });
             }
             state.nodes = active.filter(node => node.dataset.delivery === cfg.delivery);
+            showOneDescription(state.nodes, parents);
             for (const node of state.nodes) mount(node, state);
             sync(state);
+        }
+        for (const parent of observed) {
+            if (parents.has(parent)) continue;
+            layout?.unobserve(parent);
+            observed.delete(parent);
+        }
+        for (const parent of parents) {
+            if (observed.has(parent)) continue;
+            layout?.observe(parent);
+            observed.add(parent);
         }
     }
 

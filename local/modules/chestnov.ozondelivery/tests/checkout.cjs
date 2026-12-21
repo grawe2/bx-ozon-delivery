@@ -140,6 +140,23 @@ async function run(browser) {
     const contact = page.locator('[name=ORDER_PROP_1]');
     const hidden = page.locator('[name=CHESTNOV_OZON_POINT]');
     const formatted = '+7 (999) 555-23-23';
+    await page.evaluate(() => {
+        document.querySelector('section').className = 'bx-soa-pp-list-description';
+        const aside = document.querySelector('aside');
+        aside.className = 'bx-soa-pp-company-description';
+        aside.hidden = false;
+        document.querySelector('form').append(document.createElement('hr'));
+    });
+    const second = page.locator('aside .coz-button');
+    await second.waitFor({state:'hidden'});
+    assert(await open.isVisible());
+    await page.locator('section').evaluate(el => { el.hidden = true; });
+    await second.waitFor({state:'visible'});
+    await page.evaluate(() => {
+        document.querySelector('section').hidden = false;
+        document.querySelector('aside').hidden = true;
+    });
+    await open.waitFor({state:'visible'});
     await phone.pressSequentially('8999');
     assert.equal(await contact.inputValue(), '+7 (999');
     await phone.pressSequentially('5552323');
