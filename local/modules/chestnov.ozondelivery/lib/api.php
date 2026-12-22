@@ -212,7 +212,7 @@ final class Api
             'client_secret' => $secret,
         ] + $grant, $diagnostic);
         $access = $reply['access_token'] ?? null;
-        $refresh = $reply['refresh_token'] ?? null;
+        $refresh = $reply['refresh_token'] ?? ($grant['grant_type'] === 'refresh_token' ? $grant['refresh_token'] : null);
         $expires = filter_var($reply['expires_in'] ?? null, FILTER_VALIDATE_INT);
         if (!is_string($access) || ($grant['grant_type'] !== 'client_credentials' && (!is_string($refresh) || $refresh === ''))
             || !preg_match('/^[A-Za-z0-9_-]+\.([A-Za-z0-9_-]+)\.[A-Za-z0-9_-]+$/D', $access, $parts)

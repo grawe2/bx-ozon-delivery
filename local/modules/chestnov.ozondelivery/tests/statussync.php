@@ -95,6 +95,8 @@ namespace Chestnov\OzonDelivery {
 
     final class Accounts
     {
+        public static int $renewals = 0;
+        public static function renewExpiring(): void { self::$renewals++; }
         public static function get(int $id): array { return ['MODE' => $id === 1 ? 'seller' : 'business']; }
     }
 
@@ -267,5 +269,6 @@ namespace Chestnov\OzonDelivery {
         'Agent remains scheduled and releases the lock after a database failure');
     check(end(Audit::$events)[3] === 'BATCH_FAILED' && !str_contains(json_encode(Audit::$events), 'private-'),
         'No database or API messages in logs');
+    check(Accounts::$renewals === 1, "token agent");
     echo "statussync OK\n";
 }

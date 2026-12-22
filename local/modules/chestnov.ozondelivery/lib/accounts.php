@@ -405,8 +405,25 @@ final class Accounts
         return $flow['id'];
     }
 
+    public static function renewExpiring(): void
+    {
+        $lead = 600;
+        $rows = AccountTable::getList(['select' => ['ID', 'EXPIRES_AT']]);
+        while ($row = $rows->fetch()) {
+            $expires = (int)$row['EXPIRES_AT'];
+            if ($expires <= 0 || $expires > time() + $lead) {
+                continue;
+            }
+            try {
+                self::accessToken((int)$row['ID'], lead: $lead);
+            } catch (\Throwable) {
+                Audit::write('TOKEN_RENEWAL', (int)$row['ID'], 0, 'RENEW_FAILED');
+            }
+        }
+    }
+
     /** @internal A rejected token can be replaced by another worker while we wait for the lock. */
-    public static function accessToken(int $id, ?string $rejected = null, bool $force = false, bool $readOnly = false): string
+    public static function accessToken(int $id, ?string $rejected = null, bool $force = false, bool $readOnly = false, int $lead = 90): string
     {
         if ($readOnly) {
             $row = self::record($id);
@@ -415,7 +432,7 @@ final class Accounts
             }
             return $row['keys']['access'];
         }
-        $usable = static fn(array $row): bool => !$force && $row['EXPIRES_AT'] > time() + 90
+        $usable = static fn(array $row): bool => !$force && $row['EXPIRES_AT'] > time() + $lead
             && isset($row['keys']['access']) && $row['keys']['access'] !== $rejected;
         if (!$force && $usable($row = self::record($id))) {
             return $row['keys']['access'];

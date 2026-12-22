@@ -395,6 +395,13 @@ namespace Chestnov\OzonDelivery {
     check(count(HttpClient::$requests) === $before + 5 && AccountTable::$rows === $original, 'draft checks never persist');
     check(HttpClient::$requests[$before+1][0] === 'https://api-delivery.ozon.ru/v1/delivery-point/list'
         && HttpClient::$requests[$before+1][1] === ['pagination'=>['limit'=>20]], 'bounded directory read');
+    $before = count(HttpClient::$requests);
+    AccountTable::$rows[1]['EXPIRES_AT'] = time() + 300;
+    HttpClient::$replies[] = [200, ['access_token'=>token('111'), 'expires_in'=>3600]];
+    Accounts::renewExpiring();
+    Accounts::renewExpiring();
+    check(count(HttpClient::$requests) === $before + 1 && Accounts::get(1)['EXPIRES_AT'] > time()+600
+        && Accounts::accessStates([1])[1]['canRenew'], 'renew once and preserve refresh token');
     Accounts::save(2, '222', 'Updated', $uuid, '', [], 'business', 15);
     check(BusinessPoints::$reset === 2, 'Reset business points when method changed');
     AccountTable::$rows[2]['CREDENTIALS'] = AccountTable::$rows[1]['CREDENTIALS'];

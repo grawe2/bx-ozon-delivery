@@ -17,6 +17,11 @@ final class StatusSync
     public static function agent(): string
     {
         try {
+            Accounts::renewExpiring();
+        } catch (Throwable) {
+            Audit::write('TOKEN_RENEWAL', 0, 0, 'BATCH_FAILED');
+        }
+        try {
             self::run();
         } catch (Throwable) {
             Audit::write('STATUS_SYNC', 0, 0, 'BATCH_FAILED');
